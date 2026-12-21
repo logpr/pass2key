@@ -1,0 +1,27 @@
+[package]
+name = "pass2key-crypto"
+description = "Cryptographic primitives and key handling for pass2key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+argon2.workspace = true
+cbc.workspace = true
+chacha20poly1305.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+p256.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

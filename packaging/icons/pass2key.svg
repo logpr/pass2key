@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#010101" stroke="#238636" stroke-width="2.5"/>
+  <!-- USB plug housing -->
+  <rect x="22" y="10" width="20" height="12" rx="2.5" fill="none" stroke="#8b949e" stroke-width="2.5"/>
+  <rect x="26" y="14" width="3.5" height="4" rx="0.8" fill="#8b949e"/>
+  <rect x="34.5" y="14" width="3.5" height="4" rx="0.8" fill="#8b949e"/>
+  <!-- Vault body -->
+  <rect x="16" y="22" width="32" height="32" rx="7" fill="#0d1117" stroke="#3fb950" stroke-width="2.5"/>
+  <!-- Key glyph -->
+  <circle cx="32" cy="34" r="5" fill="none" stroke="#3fb950" stroke-width="2.5"/>
+  <path d="M32 39 L32 47 M32 43.5 L36.5 43.5 M32 47 L35.5 47" stroke="#3fb950" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+</svg>

@@ -1,0 +1,20 @@
+[package]
+name = "pass2key-usb"
+description = "Removable USB storage detection for pass2key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pass2key-vault.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+udev.workspace = true

@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-linux-x86_64:
+    name: Build & Publish Linux x86_64 Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p pass2key-cli -p pass2key-ui -p pass2key-daemon
+
+      - name: Package release archive & SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          STAGE="pass2key-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "${STAGE}/bin" "${STAGE}/packaging"
+          cp target/release/pass2key "${STAGE}/bin/"
+          cp target/release/pass2key-ui "${STAGE}/bin/"
+          cp target/release/pass2key-daemon "${STAGE}/bin/"
+          cp -r packaging/* "${STAGE}/packaging/"
+          cp README.md SECURITY.md LICENSE "${STAGE}/"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          sha256sum "${STAGE}.tar.gz" > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            pass2key-*-x86_64-unknown-linux-gnu.tar.gz
+            SHA256SUMS.txt

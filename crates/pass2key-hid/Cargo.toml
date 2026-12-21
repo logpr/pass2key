@@ -1,0 +1,24 @@
+[package]
+name = "pass2key-hid"
+description = "CTAPHID framing layer and Linux UHID virtual FIDO2 transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pass2key-core.workspace = true
+pass2key-ctap.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
+pass2key-crypto.workspace = true
+pass2key-vault.workspace = true

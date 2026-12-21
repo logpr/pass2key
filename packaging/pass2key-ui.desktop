@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=pass2key
+GenericName=USB FIDO2 Authenticator
+Comment=Store and manage WebAuthn/FIDO2 passkeys on ordinary USB flash drives
+Exec=pass2key-ui
+Icon=pass2key
+Terminal=false
+Categories=Utility;Security;
+Keywords=passkey;fido2;webauthn;usb;security;authenticator;
+StartupWMClass=pass2key

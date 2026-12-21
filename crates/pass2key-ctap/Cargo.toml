@@ -1,0 +1,20 @@
+[package]
+name = "pass2key-ctap"
+description = "Platform-independent CTAP2 protocol engine and canonical CBOR codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ciborium.workspace = true
+pass2key-core.workspace = true
+pass2key-crypto.workspace = true
+pass2key-vault.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,11 @@
+# Narrowly scoped access to /dev/uhid for the pass2key virtual FIDO2 authenticator.
+#
+# SECURITY WARNING:
+# Never set MODE="0666" on /dev/uhid. Any process that can write to /dev/uhid
+# can emulate arbitrary HID devices, including synthetic keyboards.
+#
+# TAG+="uaccess" grants immediate ACL access exclusively to the active physical
+# desktop seat user (via systemd-logind / 73-seat-late.rules) without requiring
+# logout/re-login, while GROUP="pass2key" + MODE="0660" supports headless usage.
+
+KERNEL=="uhid", SUBSYSTEM=="misc", GROUP="pass2key", MODE="0660", TAG+="uaccess"

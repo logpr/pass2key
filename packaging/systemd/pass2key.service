@@ -1,0 +1,15 @@
+[Unit]
+Description=pass2key USB Vault Hotplug Daemon
+Documentation=https://github.com/pass2key/pass2key
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pass2key-daemon
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=graphical-session.target

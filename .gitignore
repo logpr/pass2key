@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.p2k
+*.p2k.tmp
+*.p2k.bak
+.pass2key/
+packaging/arch/pkg/
+packaging/arch/src/
+*.pkg.tar.*
+.DS_Store

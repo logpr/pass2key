@@ -1,0 +1,14 @@
+post_install() {
+  getent group pass2key >/dev/null || groupadd --system pass2key
+  udevadm control --reload-rules >/dev/null 2>&1 || true
+  udevadm trigger /dev/uhid >/dev/null 2>&1 || true
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  udevadm control --reload-rules >/dev/null 2>&1 || true
+  udevadm trigger /dev/uhid >/dev/null 2>&1 || true
+}

@@ -1,0 +1,36 @@
+# Maintainer: pass2key contributors
+pkgname=pass2key
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="USB-based virtual FIDO2 authenticator written in Rust for Linux"
+arch=('x86_64')
+url="https://github.com/logpr/pass2key"
+license=('MIT')
+depends=('systemd-libs' 'libfido2' 'polkit')
+makedepends=('cargo' 'rust')
+install=pass2key.install
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --locked -p pass2key-cli -p pass2key-ui -p pass2key-daemon
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/pass2key "$pkgdir/usr/bin/pass2key"
+  install -Dm755 target/release/pass2key-ui "$pkgdir/usr/bin/pass2key-ui"
+  install -Dm755 target/release/pass2key-daemon "$pkgdir/usr/bin/pass2key-daemon"
+  install -Dm644 packaging/udev/70-pass2key-uhid.rules \
+    "$pkgdir/usr/lib/udev/rules.d/70-pass2key-uhid.rules"
+  install -Dm644 packaging/systemd/pass2key.service \
+    "$pkgdir/usr/lib/systemd/user/pass2key.service"
+  install -Dm755 packaging/waybar/pass2key-waybar.sh \
+    "$pkgdir/usr/bin/pass2key-waybar.sh"
+  install -Dm644 packaging/pass2key-ui.desktop \
+    "$pkgdir/usr/share/applications/pass2key-ui.desktop"
+  install -Dm644 packaging/icons/pass2key.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/pass2key.svg"
+  install -Dm644 packaging/hypr/pass2key.conf \
+    "$pkgdir/usr/share/doc/$pkgname/hyprland-pass2key.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
