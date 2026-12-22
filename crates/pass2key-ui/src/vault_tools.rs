@@ -14,8 +14,9 @@ use pass2key_vault::SyncReport;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
-    ActiveVaultSession, HostCheck, OPENSSH_KEYGEN_CMD, PathProbe, UDEV_SETUP_CMD,
-    spawn_change_password, spawn_encrypted_backup, spawn_folder_picker, spawn_pick_backup_file,
+    ActiveVaultSession, HostCheck, OPENSSH_KEYGEN_CMD, PAM_SETUP_CMD, PathProbe, UDEV_SETUP_CMD,
+    spawn_change_password, spawn_check_latest_release, spawn_encrypted_backup, spawn_folder_picker,
+    spawn_pick_backup_file,
 };
 use crate::theme::{
     ACCENT_AMBER, ACCENT_RED, BG_BASE, BG_CARD, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, GH_GREEN,
@@ -81,7 +82,13 @@ pub struct VaultToolsState {
     pub sync_pw: String,
     pub security_feedback: Option<(bool, String)>,
     pub backup_feedback: Option<(bool, String)>,
+    pub generated_recovery_phrase: Option<Zeroizing<String>>,
+    pub recovery_enable_rx: Option<mpsc::Receiver<Result<Zeroizing<String>, String>>>,
+    pub recovery_disable_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    pub update_check_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    pub update_status: Option<(bool, String)>,
     pub ssh_copied: bool,
+    pub pam_copied: bool,
     pub pin_save_rx: Option<mpsc::Receiver<Result<(), String>>>,
     pub pw_change_rx: Option<mpsc::Receiver<Result<(), String>>>,
     pub backup_rx: Option<mpsc::Receiver<Option<Result<PathBuf, String>>>>,
@@ -99,8 +106,10 @@ impl VaultToolsState {
         self.new_pw_confirm.zeroize();
         self.restore_pw.zeroize();
         self.sync_pw.zeroize();
+        self.generated_recovery_phrase = None;
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn poll(&mut self) {
         if let Some(ref rx) = self.pin_save_rx
             && let Ok(res) = rx.try_recv()
@@ -124,6 +133,46 @@ impl VaultToolsState {
                     self.active_panel = None;
                 }
                 Err(err) => self.security_feedback = Some((false, err)),
+            }
+        }
+        if let Some(ref rx) = self.recovery_enable_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.recovery_enable_rx = None;
+            match res {
+                Ok(phrase) => {
+                    self.generated_recovery_phrase = Some(phrase);
+                    self.security_feedback = Some((
+                        true,
+                        "24 kelimelik kurtarma anahtarı oluşturuldu — güvenli bir yere kaydedin."
+                            .to_owned(),
+                    ));
+                }
+                Err(err) => self.security_feedback = Some((false, err)),
+            }
+        }
+        if let Some(ref rx) = self.recovery_disable_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.recovery_disable_rx = None;
+            match res {
+                Ok(()) => {
+                    self.generated_recovery_phrase = None;
+                    self.security_feedback = Some((
+                        true,
+                        "Kurtarma anahtarı iptal edildi ve iç anahtar yenilendi.".to_owned(),
+                    ));
+                }
+                Err(err) => self.security_feedback = Some((false, err)),
+            }
+        }
+        if let Some(ref rx) = self.update_check_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.update_check_rx = None;
+            match res {
+                Ok(msg) => self.update_status = Some((true, msg)),
+                Err(err) => self.update_status = Some((false, err)),
             }
         }
         if let Some(ref rx) = self.backup_rx
@@ -278,6 +327,12 @@ impl VaultToolsState {
 
             // Row 3: Master password rotation
             self.render_password_row(ui, ctx, sess);
+            ui.add_space(10.0);
+            hairline_divider(ui);
+            ui.add_space(10.0);
+
+            // Row 4: Optional 24-word emergency recovery kit
+            self.render_recovery_row(ui, ctx, sess);
 
             if let Some((ok, ref msg)) = self.security_feedback {
                 ui.add_space(8.0);
@@ -372,6 +427,103 @@ impl VaultToolsState {
         });
         if self.active_panel == Some(ActiveToolPanel::Password) {
             self.render_password_drawer(ui, ctx, sess);
+        }
+    }
+
+    fn render_recovery_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        sess: &ActiveVaultSession,
+    ) {
+        let has_rec = sess.has_recovery_key();
+        let busy = self.recovery_enable_rx.is_some() || self.recovery_disable_rx.is_some();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Acil Durum Kurtarma Anahtarı (24 Kelime)")
+                            .size(13.0)
+                            .strong(),
+                    );
+                    if has_rec {
+                        badge(ui, "AKTİF", GH_GREEN_BRIGHT);
+                    } else {
+                        badge(ui, "OPSİYONEL", TEXT_MUTED);
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Ana parola unutulursa kasayı geri açmak için isteğe bağlı BIP-39 24 kelimelik kurtarma kiti",
+                    )
+                    .size(11.0)
+                    .color(TEXT_SECONDARY),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let gen_lbl = if busy {
+                    "İşleniyor…"
+                } else if has_rec {
+                    "Yenile"
+                } else {
+                    "Etkinleştir"
+                };
+                if ui
+                    .add_enabled_ui(!busy, |ui| ghost_button(ui, gen_lbl, 96.0))
+                    .inner
+                    .clicked()
+                {
+                    self.security_feedback = None;
+                    self.recovery_enable_rx = Some(sess.spawn_enable_recovery_key(ctx.clone()));
+                }
+                if has_rec
+                    && ui
+                        .add_enabled_ui(!busy, |ui| ghost_button(ui, "İptal Et", 84.0))
+                        .inner
+                        .clicked()
+                {
+                    self.security_feedback = None;
+                    self.recovery_disable_rx = Some(sess.spawn_disable_recovery_key(ctx.clone()));
+                }
+            });
+        });
+
+        if let Some(ref phrase) = self.generated_recovery_phrase.clone() {
+            ui.add_space(10.0);
+            sub_drawer().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Bu 24 kelime sadece bir kez gösterilir — kağıda yazıp güvenli saklayın:",
+                    )
+                    .size(11.0)
+                    .strong()
+                    .color(ACCENT_AMBER),
+                );
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, GH_GREEN_HOVER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(phrase.as_str())
+                                .size(12.0)
+                                .color(GH_GREEN_BRIGHT),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ghost_button(ui, "24 Kelimeyi Kopyala", 0.0).clicked() {
+                        ui.ctx().copy_text(phrase.to_string());
+                    }
+                    if ghost_button(ui, "Kaydettim, Gizle", 0.0).clicked() {
+                        self.generated_recovery_phrase = None;
+                    }
+                });
+            });
         }
     }
 
@@ -737,6 +889,7 @@ impl VaultToolsState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_system_section(
         &mut self,
         ui: &mut egui::Ui,
@@ -845,8 +998,14 @@ impl VaultToolsState {
             hairline_divider(ui);
             ui.add_space(10.0);
 
-            // Row 2.5: OpenSSH ed25519-sk helper
+            // Row 2.5: OpenSSH ed25519-sk & Linux PAM helpers + update check
             self.render_openssh_row(ui);
+
+            ui.add_space(10.0);
+            hairline_divider(ui);
+            ui.add_space(10.0);
+
+            self.render_pam_and_update_rows(ui);
 
             ui.add_space(10.0);
             hairline_divider(ui);
@@ -883,6 +1042,73 @@ impl VaultToolsState {
                 if ghost_button(ui, lbl, 118.0).clicked() {
                     ui.ctx().copy_text(OPENSSH_KEYGEN_CMD.to_owned());
                     self.ssh_copied = true;
+                }
+            });
+        });
+    }
+
+    fn render_pam_and_update_rows(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Linux sudo / PAM Girişi").size(13.0).strong());
+                    badge(ui, "pam-u2f", TEXT_SECONDARY);
+                });
+                ui.label(
+                    RichText::new(PAM_SETUP_CMD)
+                        .size(10.5)
+                        .color(TEXT_SECONDARY),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let lbl = if self.pam_copied {
+                    "Kopyalandı ✓"
+                } else {
+                    "Komutu Kopyala"
+                };
+                if ghost_button(ui, lbl, 118.0).clicked() {
+                    ui.ctx().copy_text(PAM_SETUP_CMD.to_owned());
+                    self.pam_copied = true;
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        hairline_divider(ui);
+        ui.add_space(10.0);
+
+        let checking = self.update_check_rx.is_some();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(format!("Sürüm Kontrolü (v{})", env!("CARGO_PKG_VERSION")))
+                        .size(13.0)
+                        .strong(),
+                );
+                let sub = match &self.update_status {
+                    Some((_, msg)) => msg.as_str(),
+                    None => "Telemetri yok — sadece tıkladığınızda GitHub Releases kontrol edilir",
+                };
+                let color = match &self.update_status {
+                    Some((true, _)) => GH_GREEN_BRIGHT,
+                    Some((false, _)) => ACCENT_RED,
+                    None => TEXT_SECONDARY,
+                };
+                ui.label(RichText::new(sub).size(11.0).color(color));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let lbl = if checking {
+                    "Kontrol…"
+                } else {
+                    "Güncelleme Denetle"
+                };
+                if ui
+                    .add_enabled_ui(!checking, |ui| ghost_button(ui, lbl, 136.0))
+                    .inner
+                    .clicked()
+                {
+                    self.update_status = None;
+                    self.update_check_rx = Some(spawn_check_latest_release(ui.ctx().clone()));
                 }
             });
         });

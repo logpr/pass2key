@@ -3,7 +3,10 @@
 mod doctor;
 mod runner;
 
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -116,6 +119,19 @@ enum Commands {
         #[arg(long)]
         comment: Option<String>,
     },
+    /// Manage optional 24-word BIP-39 emergency recovery kits (`v2` vaults).
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryAction,
+    },
+    /// Configure Linux `pam-u2f` (`sudo` / Polkit / lock-screen FIDO2 login) using pass2key.
+    PamSetup {
+        /// Output `u2f_keys` path (default: `~/.config/Yubico/u2f_keys`).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Check GitHub Releases for a newer pass2key version (on-demand, zero telemetry).
+    UpdateCheck,
     /// Verify encrypted vault AEAD authentication and CBOR integrity offline.
     Verify {
         /// Path to the USB mount containing `.pass2key/vault.p2k`.
@@ -156,6 +172,28 @@ enum CredentialsAction {
         /// Hex ID (or unambiguous hex prefix) of the credential to remove.
         #[arg(long)]
         id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RecoveryAction {
+    /// Generate (or rotate) an optional 24-word BIP-39 recovery phrase for a vault.
+    Generate {
+        /// Path to the USB mount containing `.pass2key/vault.p2k`.
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    /// Revoke and remove the optional 24-word recovery key (rotates internal master key).
+    Disable {
+        /// Path to the USB mount containing `.pass2key/vault.p2k`.
+        #[arg(long)]
+        vault: Option<PathBuf>,
+    },
+    /// Recover a locked vault using its 24-word recovery phrase and set a new master password.
+    Recover {
+        /// Path to the USB mount containing `.pass2key/vault.p2k`.
+        #[arg(long)]
+        vault: Option<PathBuf>,
     },
 }
 
@@ -393,6 +431,7 @@ fn handle_credentials(action: CredentialsAction, json: bool) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn runtime_socket_path(name: &str) -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
@@ -400,6 +439,7 @@ fn runtime_socket_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[cfg(unix)]
 fn query_daemon_ipc(cmd: &str, json: bool) -> Result<()> {
     let sock = runtime_socket_path("daemon.sock");
 
@@ -421,6 +461,12 @@ fn query_daemon_ipc(cmd: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn query_daemon_ipc(_cmd: &str, _json: bool) -> Result<()> {
+    bail!("background daemon IPC is only supported on Linux/Unix")
+}
+
+#[cfg(unix)]
 fn handle_ui_lock(json: bool) -> Result<()> {
     let sock = runtime_socket_path("ui.sock");
     let mut stream = UnixStream::connect(&sock)
@@ -434,23 +480,36 @@ fn handle_ui_lock(json: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn handle_ui_lock(_json: bool) -> Result<()> {
+    bail!("remote UI lock IPC is only supported on Linux/Unix")
+}
+
 fn handle_ui_unlock(json: bool) -> Result<()> {
-    let sock = runtime_socket_path("ui.sock");
-    if let Ok(mut stream) = UnixStream::connect(&sock) {
-        let _ = stream.write_all(b"show\n");
-        if json {
-            println!("{}", serde_json::json!({ "status": "shown" }));
-        } else {
-            println!("Brought pass2key-ui window to front.");
+    #[cfg(unix)]
+    {
+        let sock = runtime_socket_path("ui.sock");
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.write_all(b"show\n");
+            if json {
+                println!("{}", serde_json::json!({ "status": "shown" }));
+            } else {
+                println!("Brought pass2key-ui window to front.");
+            }
+            return Ok(());
         }
-        return Ok(());
     }
 
+    let bin_name = if cfg!(target_os = "windows") {
+        "pass2key-ui.exe"
+    } else {
+        "pass2key-ui"
+    };
     let ui_bin = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("pass2key-ui")))
+        .and_then(|p| p.parent().map(|d| d.join(bin_name)))
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("pass2key-ui"));
+        .unwrap_or_else(|| PathBuf::from(bin_name));
 
     std::process::Command::new(&ui_bin)
         .stdin(std::process::Stdio::null())
@@ -462,7 +521,184 @@ fn handle_ui_unlock(json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::json!({ "status": "launched" }));
     } else {
-        println!("Launched pass2key-ui.");
+        println!("Launched {bin_name}.");
+    }
+    Ok(())
+}
+
+fn handle_recovery(action: RecoveryAction, json: bool) -> Result<()> {
+    match action {
+        RecoveryAction::Generate { vault } => {
+            let root = resolve_existing_vault_path(vault)?;
+            let pw = prompt_password("Master password: ")?;
+            let mut unlocked = UnlockedVault::open(&root, pw.as_bytes())
+                .context("failed to unlock pass2key vault")?;
+            let phrase = unlocked
+                .enable_recovery_key()
+                .context("failed to enable 24-word recovery key")?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "recovery_enabled",
+                        "vault": root,
+                        "recovery_phrase": phrase.as_str(),
+                    }))?
+                );
+            } else {
+                println!("Optional 24-word BIP-39 Recovery Kit enabled (vault upgraded to v2).");
+                println!("Write these 24 words down offline and store them safely:\n");
+                println!("  {}\n", phrase.as_str());
+            }
+            Ok(())
+        }
+        RecoveryAction::Disable { vault } => {
+            let root = resolve_existing_vault_path(vault)?;
+            let pw = prompt_password("Master password: ")?;
+            let mut unlocked = UnlockedVault::open(&root, pw.as_bytes())
+                .context("failed to unlock pass2key vault")?;
+            unlocked
+                .disable_recovery_key()
+                .context("failed to disable recovery key")?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "status": "recovery_disabled", "vault": root })
+                );
+            } else {
+                println!("Revoked 24-word recovery key and rotated internal vault master key.");
+            }
+            Ok(())
+        }
+        RecoveryAction::Recover { vault } => {
+            let root = resolve_existing_vault_path(vault)?;
+            eprint!("Enter 24-word recovery phrase: ");
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            let phrase = Zeroizing::new(line);
+
+            let new_pw1 = prompt_password("Enter new master password: ")?;
+            if new_pw1.len() < 8 {
+                bail!("new master password must be at least 8 characters");
+            }
+            let new_pw2 = prompt_password("Confirm new master password: ")?;
+            if new_pw1.as_str() != new_pw2.as_str() {
+                bail!("passwords do not match");
+            }
+
+            let recovered =
+                UnlockedVault::recover_with_phrase(&root, phrase.as_str(), new_pw1.as_bytes())
+                    .context(
+                        "recovery failed (invalid 24-word phrase or vault has no recovery kit)",
+                    )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "recovered",
+                        "vault": root,
+                        "credentials": recovered.credential_count(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Vault recovered ({} passkeys) and master password updated.",
+                    recovered.credential_count()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_pam_setup(output: Option<PathBuf>) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = output;
+        bail!("Linux PAM (`pam-u2f`) setup is only supported on Linux");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = output.unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map_or_else(|| PathBuf::from("."), PathBuf::from)
+                .join(".config/Yubico/u2f_keys")
+        });
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+        println!("Registering active pass2key FIDO2 authenticator with pamu2fcfg...");
+        println!("Approve the WebAuthn prompt in pass2key when it appears.");
+        let out = std::process::Command::new("pamu2fcfg")
+            .args(["-u", &user])
+            .output()
+            .context("failed to run `pamu2fcfg` (install `pam-u2f` / `libpam-u2f`)")?;
+        if !out.status.success() {
+            bail!(
+                "pamu2fcfg failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        std::fs::write(&target, &out.stdout)?;
+        println!("\nSaved PAM U2F mapping to {}", target.display());
+        println!(
+            "To enable USB passkey approval for `sudo`, add this line at the top of /etc/pam.d/sudo:"
+        );
+        println!("  auth sufficient pam_u2f.so cue");
+        Ok(())
+    }
+}
+
+fn handle_update_check(json: bool) -> Result<()> {
+    let url = "https://api.github.com/repos/logpr/pass2key/releases/latest";
+    let out = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: pass2key",
+            url,
+        ])
+        .output()
+        .context("failed to execute `curl` to check GitHub Releases")?;
+    if !out.status.success() {
+        bail!(
+            "release check failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let latest = val
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let release_url = val
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("https://github.com/logpr/pass2key/releases");
+    let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let up_to_date = latest == current;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "current": current,
+                "latest": latest,
+                "up_to_date": up_to_date,
+                "url": release_url,
+            }))?
+        );
+    } else if up_to_date {
+        println!("pass2key is up to date ({current}).");
+    } else {
+        println!("Update available: {latest} (installed: {current})");
+        println!("Download: {release_url}");
     }
     Ok(())
 }
@@ -485,6 +721,14 @@ fn handle_verify(vault: Option<PathBuf>, json: bool) -> Result<()> {
                 "configured"
             } else {
                 "not set"
+            }
+        );
+        println!(
+            "  Recovery kit:    {}",
+            if report.has_recovery_key {
+                "enabled (24-word BIP-39)"
+            } else {
+                "disabled"
             }
         );
         println!(
@@ -772,6 +1016,12 @@ fn main() -> Result<()> {
             resident,
             comment,
         } => handle_ssh_keygen(output, resident, comment),
+
+        Commands::Recovery { action } => handle_recovery(action, cli.json),
+
+        Commands::PamSetup { output } => handle_pam_setup(output),
+
+        Commands::UpdateCheck => handle_update_check(cli.json),
 
         Commands::Verify { vault } => handle_verify(vault, cli.json),
 

@@ -1,0 +1,37 @@
+# Maintainer: Varp <https://github.com/logpr/pass2key>
+pkgname=pass2key-bin
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="USB-based virtual FIDO2 authenticator written in Rust for Linux (prebuilt binary)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/logpr/pass2key"
+license=('MIT')
+depends=('systemd-libs' 'libfido2' 'polkit')
+provides=('pass2key')
+conflicts=('pass2key')
+install=pass2key.install
+source_x86_64=("https://github.com/logpr/pass2key/releases/download/v${pkgver}/pass2key-v${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("https://github.com/logpr/pass2key/releases/download/v${pkgver}/pass2key-v${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  local _target="${CARCH}-unknown-linux-gnu"
+  cd "${srcdir}/pass2key-v${pkgver}-${_target}"
+  install -Dm755 bin/pass2key "$pkgdir/usr/bin/pass2key"
+  install -Dm755 bin/pass2key-ui "$pkgdir/usr/bin/pass2key-ui"
+  install -Dm755 bin/pass2key-daemon "$pkgdir/usr/bin/pass2key-daemon"
+  install -Dm644 packaging/udev/70-pass2key-uhid.rules \
+    "$pkgdir/usr/lib/udev/rules.d/70-pass2key-uhid.rules"
+  install -Dm644 packaging/systemd/pass2key.service \
+    "$pkgdir/usr/lib/systemd/user/pass2key.service"
+  install -Dm755 packaging/waybar/pass2key-waybar.sh \
+    "$pkgdir/usr/bin/pass2key-waybar.sh"
+  install -Dm644 packaging/pass2key-ui.desktop \
+    "$pkgdir/usr/share/applications/pass2key-ui.desktop"
+  install -Dm644 packaging/icons/pass2key.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/pass2key.svg"
+  install -Dm644 packaging/hypr/pass2key.conf \
+    "$pkgdir/usr/share/doc/$pkgname/hyprland-pass2key.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

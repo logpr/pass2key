@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -23,6 +23,7 @@ repository = "https://github.com/logpr/pass2key"
 aes = "0.8"
 anyhow = "1.0"
 argon2 = "0.5"
+bip39 = { version = "2.1", default-features = false }
 cbc = "0.1"
 chacha20poly1305 = "0.10"
 ciborium = "0.2"
@@ -92,4 +93,37 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+# Optimize release binaries for minimal footprint and fast startup while keeping
+# cryptographic hot paths at maximum speed (`opt-level = 3`).
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.blake2]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.p256]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+
+[profile.release.package.ed25519-dalek]
 opt-level = 3

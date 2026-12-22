@@ -62,6 +62,9 @@ pub enum CryptoError {
     /// CBOR encoding error for COSE key.
     #[error("COSE key encoding error: {0}")]
     CoseEncode(String),
+    /// Invalid BIP-39 24-word recovery phrase or checksum mismatch.
+    #[error("invalid recovery phrase: {0}")]
+    InvalidRecoveryPhrase(String),
 }
 
 /// Argon2id memory, iteration, and parallelism parameters.
@@ -126,6 +129,35 @@ pub fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
         <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC-SHA256 accepts 32-byte keys");
     mac.update(data);
     mac.finalize().into_bytes().into()
+}
+
+/// Generate a fresh 256-bit CSPRNG optional emergency recovery phrase encoded
+/// as 24 standard BIP-39 English words (includes 8-bit SHA-256 checksum).
+#[must_use]
+pub fn generate_recovery_phrase() -> Zeroizing<String> {
+    let entropy = Zeroizing::new(random_bytes::<32>());
+    let mnemonic = bip39::Mnemonic::from_entropy(entropy.as_slice())
+        .expect("32-byte entropy always produces a valid 24-word BIP-39 mnemonic");
+    Zeroizing::new(mnemonic.to_string())
+}
+
+/// Validate and normalize a user-entered 24-word BIP-39 recovery phrase
+/// (trims whitespace, collapses spaces, lowercases, verifies BIP-39 checksum).
+pub fn normalize_recovery_phrase(input: &str) -> Result<Zeroizing<String>, CryptoError> {
+    let collapsed = input
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mnemonic = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &collapsed)
+        .map_err(|err| CryptoError::InvalidRecoveryPhrase(err.to_string()))?;
+    if mnemonic.word_count() != 24 {
+        return Err(CryptoError::InvalidRecoveryPhrase(format!(
+            "expected 24 words, got {}",
+            mnemonic.word_count()
+        )));
+    }
+    Ok(Zeroizing::new(mnemonic.to_string()))
 }
 
 /// Derive a 256-bit key encryption key from `password` and `salt` using Argon2id v19.
@@ -499,5 +531,27 @@ mod tests {
         let mac3 = hmac_sha256(&key, b"Different");
         assert_eq!(mac1, mac2);
         assert_ne!(mac1, mac3);
+    }
+
+    #[test]
+    fn recovery_phrase_generates_24_bip39_words_and_validates_checksum() {
+        let phrase = generate_recovery_phrase();
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        assert_eq!(words.len(), 24);
+
+        // Extra spaces and mixed case normalize identically.
+        let messy = format!("  {}  ", phrase.to_uppercase().replace(' ', "   "));
+        let normalized = normalize_recovery_phrase(&messy).expect("valid phrase");
+        assert_eq!(normalized.as_str(), phrase.as_str());
+
+        // Corrupted checksum / wrong word count must fail.
+        assert!(normalize_recovery_phrase("abandon abandon abandon").is_err());
+        let mut tampered = words;
+        tampered[23] = if tampered[23] == "abandon" {
+            "ability"
+        } else {
+            "abandon"
+        };
+        assert!(normalize_recovery_phrase(&tampered.join(" ")).is_err());
     }
 }

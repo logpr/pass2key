@@ -20,8 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use pass2key_crypto::KdfParams as VaultKdfParams;
 use pass2key_crypto::{
     CryptoError, KEY_LEN, KdfParams, NONCE_LEN, P256_SCALAR_LEN, SALT_LEN,
-    decrypt_xchacha20_poly1305, derive_key_argon2id, encrypt_xchacha20_poly1305, hash_pin_left16,
-    random_bytes,
+    decrypt_xchacha20_poly1305, derive_key_argon2id, encrypt_xchacha20_poly1305,
+    generate_recovery_phrase, hash_pin_left16, normalize_recovery_phrase, random_bytes,
 };
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -44,8 +44,23 @@ pub const CONFIG_FILENAME: &str = "config.toml";
 /// Binary magic header identifying a `pass2key` vault file.
 pub const VAULT_MAGIC: [u8; 4] = *b"P2KV";
 
-/// Current binary vault format version.
+/// Legacy single-key vault binary format version (password-only).
 pub const VAULT_FORMAT_VERSION: u16 = 1;
+
+/// Key-wrapped vault format version supporting an optional 24-word recovery slot.
+pub const VAULT_FORMAT_VERSION_V2: u16 = 2;
+
+/// Length of an XChaCha20-Poly1305 wrapped 32-byte key (32B key + 16B Poly1305 tag).
+const WRAPPED_KEY_LEN: usize = KEY_LEN + 16;
+
+/// Size of the v2 password slot (`24B nonce + 48B wrapped master key`).
+const V2_PW_SLOT_LEN: usize = NONCE_LEN + WRAPPED_KEY_LEN;
+
+/// Size of the optional v2 recovery slot (`32B salt + 24B nonce + 48B wrapped master key`).
+const V2_REC_SLOT_LEN: usize = SALT_LEN + NONCE_LEN + WRAPPED_KEY_LEN;
+
+const AAD_V2_PW_SLOT: &[u8] = b"P2KV2-PW-SLOT";
+const AAD_V2_REC_SLOT: &[u8] = b"P2KV2-REC-SLOT";
 
 /// Cipher suite identifier for XChaCha20-Poly1305.
 pub const CIPHER_XCHACHA20_POLY1305: u8 = 1;
@@ -167,7 +182,7 @@ impl VaultHeader {
             ));
         }
         let version = u16::from_le_bytes([raw[4], raw[5]]);
-        if version != VAULT_FORMAT_VERSION {
+        if version != VAULT_FORMAT_VERSION && version != VAULT_FORMAT_VERSION_V2 {
             return Err(VaultError::Corrupted(format!(
                 "unsupported vault format version {version}"
             )));
@@ -264,6 +279,7 @@ impl CredentialAlgorithm {
 
 /// Result of a full authenticated AEAD + CBOR vault integrity check.
 #[derive(Debug, Clone, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VaultVerification {
     /// Path to `vault.p2k`.
     pub vault_path: PathBuf,
@@ -273,6 +289,8 @@ pub struct VaultVerification {
     pub credential_count: usize,
     /// Whether a CTAP2 `ClientPIN` is configured in the vault.
     pub has_pin: bool,
+    /// Whether an optional 24-word recovery kit is enabled on this vault.
+    pub has_recovery_key: bool,
     /// Whether an automatic rollback backup (`vault.p2k.bak`) exists alongside the vault.
     pub has_rollback_backup: bool,
     /// Whether verification had to fall back to `vault.p2k.bak`.
@@ -456,16 +474,27 @@ struct VaultPayload {
     pin_state: Option<PinState>,
 }
 
+/// Optional wrapped master-key slot for the 24-word BIP-39 emergency recovery kit.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+struct RecoverySlot {
+    salt: [u8; SALT_LEN],
+    wrap_nonce: [u8; NONCE_LEN],
+    wrapped_mk: [u8; WRAPPED_KEY_LEN],
+}
+
 /// An unlocked in-memory pass2key vault tied to a mounted directory/USB root.
 ///
-/// Dropping `UnlockedVault` automatically zeroizes the derived KEK and every
-/// decrypted credential private key.
+/// Dropping `UnlockedVault` automatically zeroizes the derived KEK, master key,
+/// and every decrypted credential private key.
 pub struct UnlockedVault {
     usb_root: PathBuf,
     config: VaultConfig,
+    format_version: u16,
     kdf_params: KdfParams,
     salt: [u8; SALT_LEN],
     kek: Zeroizing<[u8; KEY_LEN]>,
+    master_key: Zeroizing<[u8; KEY_LEN]>,
+    recovery_slot: Option<RecoverySlot>,
     payload: VaultPayload,
 }
 
@@ -528,15 +557,9 @@ pub fn restore_encrypted_backup(
         return Err(VaultError::Corrupted("backup file truncated".to_owned()));
     }
 
-    let header_bytes = &raw[..VAULT_HEADER_LEN];
-    let ciphertext = &raw[VAULT_HEADER_LEN..];
-    let header = VaultHeader::from_bytes(header_bytes)?;
-    let kek = derive_key_argon2id(password, &header.salt, header.kdf_params)?;
-    let plaintext = decrypt_xchacha20_poly1305(&kek, &header.nonce, header_bytes, ciphertext)?;
-    let payload: VaultPayload = ciborium::from_reader(plaintext.as_slice())
-        .map_err(|err| VaultError::Encoding(err.to_string()))?;
-
+    let opened = decrypt_vault_bytes(&raw, password, None)?;
     let config = VaultConfig {
+        vault_version: opened.header.version,
         label: label
             .filter(|l| !l.trim().is_empty())
             .unwrap_or_else(|| load_config(target_root).unwrap_or_default().label),
@@ -546,10 +569,13 @@ pub fn restore_encrypted_backup(
     let mut restored = UnlockedVault {
         usb_root: target_root.to_path_buf(),
         config,
-        kdf_params: header.kdf_params,
-        salt: header.salt,
-        kek,
-        payload,
+        format_version: opened.header.version,
+        kdf_params: opened.header.kdf_params,
+        salt: opened.header.salt,
+        kek: opened.kek,
+        master_key: opened.master_key,
+        recovery_slot: opened.recovery_slot,
+        payload: opened.payload,
     };
     restored.save_config()?;
     restored.save()?;
@@ -630,14 +656,13 @@ pub fn verify_vault_integrity(
     let bpath = vault_backup_path(usb_root);
     let has_rollback_backup = bpath.is_file();
 
-    let (header, payload, recovered_from_backup) = match decrypt_vault_file(&vpath, password, None)
-    {
-        Ok((hdr, _kek, payload)) => (hdr, payload, false),
+    let (opened, recovered_from_backup) = match decrypt_vault_file(&vpath, password, None) {
+        Ok(o) => (o, false),
         Err(primary_err)
             if has_rollback_backup && should_try_backup(&vpath, &bpath, &primary_err) =>
         {
             match decrypt_vault_file(&bpath, password, None) {
-                Ok((hdr, _kek, payload)) => (hdr, payload, true),
+                Ok(o) => (o, true),
                 Err(_) => return Err(primary_err),
             }
         }
@@ -647,12 +672,13 @@ pub fn verify_vault_integrity(
     let config = load_config(usb_root).unwrap_or_default();
     Ok(VaultVerification {
         vault_path: vpath,
-        format_version: header.version,
-        credential_count: payload.credentials.len(),
-        has_pin: payload.pin_state.is_some(),
+        format_version: opened.header.version,
+        credential_count: opened.payload.credentials.len(),
+        has_pin: opened.payload.pin_state.is_some(),
+        has_recovery_key: opened.recovery_slot.is_some(),
         has_rollback_backup,
         recovered_from_backup,
-        kdf_params: header.kdf_params,
+        kdf_params: opened.header.kdf_params,
         config,
     })
 }
@@ -728,9 +754,12 @@ impl UnlockedVault {
         let mut vault = Self {
             usb_root: usb_root.to_path_buf(),
             config,
+            format_version: VAULT_FORMAT_VERSION,
             kdf_params,
             salt,
+            master_key: Zeroizing::new(*kek),
             kek,
+            recovery_slot: None,
             payload,
         };
         vault.save_config()?;
@@ -739,7 +768,7 @@ impl UnlockedVault {
         Ok(vault)
     }
 
-    /// Unlock and verify an existing encrypted vault.
+    /// Unlock and verify an existing encrypted vault (supports both v1 and v2 formats).
     ///
     /// If `vault.p2k` is missing or corrupted due to an interrupted write on
     /// removable media, automatically falls back to `vault.p2k.bak` and heals
@@ -752,14 +781,12 @@ impl UnlockedVault {
         let bpath = vault_backup_path(usb_root);
 
         let mut cached_kdf: Option<([u8; SALT_LEN], KdfParams, Zeroizing<[u8; KEY_LEN]>)> = None;
-        let (header, kek, payload, recovered) = match decrypt_vault_file(&vpath, password, None) {
-            Ok((hdr, kek, payload)) => (hdr, kek, payload, false),
+        let (opened, recovered) = match decrypt_vault_file(&vpath, password, None) {
+            Ok(o) => (o, false),
             Err(primary_err) => {
                 if !bpath.is_file() || !should_try_backup(&vpath, &bpath, &primary_err) {
                     return Err(primary_err);
                 }
-                // Capture derived KEK if header parsed cleanly so checking the
-                // backup with the same salt avoids double Argon2id work on wrong password.
                 if let Ok(raw) = fs::read(&vpath)
                     && raw.len() >= VAULT_HEADER_LEN
                     && let Ok(hdr) = VaultHeader::from_bytes(&raw)
@@ -769,14 +796,14 @@ impl UnlockedVault {
                 }
                 let hint = cached_kdf.as_ref().map(|(s, p, k)| (s, *p, &**k));
                 match decrypt_vault_file(&bpath, password, hint) {
-                    Ok((hdr, kek, payload)) => {
+                    Ok(o) => {
                         warn!(
                             primary = %vpath.display(),
                             backup = %bpath.display(),
                             error = %primary_err,
                             "primary vault.p2k failed verification; recovered from vault.p2k.bak"
                         );
-                        (hdr, kek, payload, true)
+                        (o, true)
                     }
                     Err(_) => return Err(primary_err),
                 }
@@ -787,7 +814,8 @@ impl UnlockedVault {
 
         debug!(
             path = %vpath.display(),
-            credentials = payload.credentials.len(),
+            version = opened.header.version,
+            credentials = opened.payload.credentials.len(),
             recovered,
             "unlocked pass2key vault"
         );
@@ -795,16 +823,111 @@ impl UnlockedVault {
         let mut vault = Self {
             usb_root: usb_root.to_path_buf(),
             config,
-            kdf_params: header.kdf_params,
-            salt: header.salt,
-            kek,
-            payload,
+            format_version: opened.header.version,
+            kdf_params: opened.header.kdf_params,
+            salt: opened.header.salt,
+            kek: opened.kek,
+            master_key: opened.master_key,
+            recovery_slot: opened.recovery_slot,
+            payload: opened.payload,
         };
         if recovered {
-            // Heal the primary vault.p2k from the authenticated rollback copy.
             let _ = vault.save();
         }
         Ok(vault)
+    }
+
+    /// Recover a locked v2 vault using its optional 24-word BIP-39 recovery
+    /// phrase, setting `new_password` as the new master password and returning
+    /// the unlocked vault.
+    pub fn recover_with_phrase(
+        usb_root: &Path,
+        recovery_phrase: &str,
+        new_password: &[u8],
+    ) -> Result<Self, VaultError> {
+        if new_password.is_empty() {
+            return Err(VaultError::EmptyPassword);
+        }
+        let normalized = normalize_recovery_phrase(recovery_phrase)?;
+        let vpath = vault_file_path(usb_root);
+        let raw = fs::read(&vpath).map_err(|_| VaultError::NotFound(vpath.clone()))?;
+        let opened = decrypt_vault_bytes_with_recovery(&raw, normalized.as_bytes())?;
+
+        let new_salt = random_bytes::<SALT_LEN>();
+        let new_kek = derive_key_argon2id(new_password, &new_salt, opened.header.kdf_params)?;
+        let mut config = load_config(usb_root).unwrap_or_default();
+        config.vault_version = VAULT_FORMAT_VERSION_V2;
+
+        let mut vault = Self {
+            usb_root: usb_root.to_path_buf(),
+            config,
+            format_version: VAULT_FORMAT_VERSION_V2,
+            kdf_params: opened.header.kdf_params,
+            salt: new_salt,
+            kek: new_kek,
+            master_key: opened.master_key,
+            recovery_slot: opened.recovery_slot,
+            payload: opened.payload,
+        };
+        vault.save_config()?;
+        vault.save_without_rollback_snapshot()?;
+        let _ = fs::remove_file(vault_backup_path(usb_root));
+        Ok(vault)
+    }
+
+    /// Return `true` if this vault has an active optional 24-word recovery key.
+    #[must_use]
+    pub const fn has_recovery_key(&self) -> bool {
+        self.recovery_slot.is_some()
+    }
+
+    /// Enable (or rotate) the optional 24-word BIP-39 emergency recovery key.
+    ///
+    /// Upgrades a v1 vault to v2 transparently, wraps the vault's master key
+    /// with a fresh Argon2id-derived recovery KEK, saves atomically, and
+    /// returns the 24 words once for the user to record offline.
+    pub fn enable_recovery_key(&mut self) -> Result<Zeroizing<String>, VaultError> {
+        let phrase = generate_recovery_phrase();
+        if self.format_version == VAULT_FORMAT_VERSION {
+            self.master_key = Zeroizing::new(random_bytes::<KEY_LEN>());
+            self.format_version = VAULT_FORMAT_VERSION_V2;
+            self.config.vault_version = VAULT_FORMAT_VERSION_V2;
+        }
+        let rec_salt = random_bytes::<SALT_LEN>();
+        let rec_kek = derive_key_argon2id(phrase.as_bytes(), &rec_salt, self.kdf_params)?;
+        let wrap_nonce = random_bytes::<NONCE_LEN>();
+        let wrapped = encrypt_xchacha20_poly1305(
+            &rec_kek,
+            &wrap_nonce,
+            AAD_V2_REC_SLOT,
+            self.master_key.as_slice(),
+        )?;
+        let mut wrapped_mk = [0u8; WRAPPED_KEY_LEN];
+        wrapped_mk.copy_from_slice(&wrapped);
+
+        self.recovery_slot = Some(RecoverySlot {
+            salt: rec_salt,
+            wrap_nonce,
+            wrapped_mk,
+        });
+        self.save_config()?;
+        self.save_without_rollback_snapshot()?;
+        let _ = fs::remove_file(vault_backup_path(&self.usb_root));
+        Ok(phrase)
+    }
+
+    /// Revoke and remove the optional 24-word recovery key, rotating the
+    /// internal master key so previously written phrases can no longer decrypt
+    /// updated vault files.
+    pub fn disable_recovery_key(&mut self) -> Result<(), VaultError> {
+        if self.recovery_slot.is_none() {
+            return Ok(());
+        }
+        self.recovery_slot = None;
+        self.master_key = Zeroizing::new(random_bytes::<KEY_LEN>());
+        self.save_without_rollback_snapshot()?;
+        let _ = fs::remove_file(vault_backup_path(&self.usb_root));
+        Ok(())
     }
 
     /// Path of the USB mount or directory hosting this vault.
@@ -930,6 +1053,9 @@ impl UnlockedVault {
         let new_salt = random_bytes::<SALT_LEN>();
         let new_kek = derive_key_argon2id(new_password, &new_salt, self.kdf_params)?;
         self.salt = new_salt;
+        if self.format_version == VAULT_FORMAT_VERSION {
+            self.master_key = Zeroizing::new(*new_kek);
+        }
         self.kek = new_kek;
         // Purge rollback backup from the old password epoch so old-password
         // ciphertext never remains on the USB drive.
@@ -1276,7 +1402,7 @@ impl UnlockedVault {
             .map_err(|err| VaultError::Encoding(err.to_string()))?;
 
         let header = VaultHeader {
-            version: VAULT_FORMAT_VERSION,
+            version: self.format_version,
             cipher_id: CIPHER_XCHACHA20_POLY1305,
             kdf_id: KDF_ARGON2ID,
             kdf_params: self.kdf_params,
@@ -1285,8 +1411,34 @@ impl UnlockedVault {
         };
         let header_bytes = header.to_bytes();
 
+        let mut envelope =
+            Vec::with_capacity(VAULT_HEADER_LEN + V2_PW_SLOT_LEN + 1 + V2_REC_SLOT_LEN);
+        envelope.extend_from_slice(&header_bytes);
+        let payload_key: &[u8; KEY_LEN] = if self.format_version == VAULT_FORMAT_VERSION_V2 {
+            let pw_wrap_nonce = random_bytes::<NONCE_LEN>();
+            let pw_wrapped = encrypt_xchacha20_poly1305(
+                &self.kek,
+                &pw_wrap_nonce,
+                AAD_V2_PW_SLOT,
+                self.master_key.as_slice(),
+            )?;
+            envelope.extend_from_slice(&pw_wrap_nonce);
+            envelope.extend_from_slice(&pw_wrapped);
+            if let Some(ref rec) = self.recovery_slot {
+                envelope.push(1);
+                envelope.extend_from_slice(&rec.salt);
+                envelope.extend_from_slice(&rec.wrap_nonce);
+                envelope.extend_from_slice(&rec.wrapped_mk);
+            } else {
+                envelope.push(0);
+            }
+            &self.master_key
+        } else {
+            &self.kek
+        };
+
         let ciphertext =
-            encrypt_xchacha20_poly1305(&self.kek, &header.nonce, &header_bytes, &plaintext)?;
+            encrypt_xchacha20_poly1305(payload_key, &header.nonce, &envelope, &plaintext)?;
 
         let vpath = vault_file_path(&self.usb_root);
         let bak_path = vault_backup_path(&self.usb_root);
@@ -1294,7 +1446,7 @@ impl UnlockedVault {
 
         {
             let mut tmp = open_private_write(&tmp_path)?;
-            tmp.write_all(&header_bytes)?;
+            tmp.write_all(&envelope)?;
             tmp.write_all(&ciphertext)?;
             tmp.sync_all()?;
         }
@@ -1326,7 +1478,8 @@ impl UnlockedVault {
 
         debug!(
             path = %vpath.display(),
-            bytes = header_bytes.len() + ciphertext.len(),
+            bytes = envelope.len() + ciphertext.len(),
+            version = self.format_version,
             "saved encrypted pass2key vault atomically"
         );
         Ok(())
@@ -1401,11 +1554,170 @@ fn should_try_backup(vpath: &Path, bpath: &Path, primary_err: &VaultError) -> bo
     }
 }
 
+struct OpenedVaultData {
+    header: VaultHeader,
+    kek: Zeroizing<[u8; KEY_LEN]>,
+    master_key: Zeroizing<[u8; KEY_LEN]>,
+    recovery_slot: Option<RecoverySlot>,
+    payload: VaultPayload,
+}
+
+type V2Slots = (
+    [u8; NONCE_LEN],
+    [u8; WRAPPED_KEY_LEN],
+    Option<RecoverySlot>,
+    usize,
+);
+
+fn parse_v2_slots(raw: &[u8]) -> Result<V2Slots, VaultError> {
+    let min_len = VAULT_HEADER_LEN + V2_PW_SLOT_LEN + 1 + MIN_CIPHERTEXT_LEN;
+    if raw.len() < min_len {
+        return Err(VaultError::Corrupted(
+            "v2 vault file truncated before key slots".to_owned(),
+        ));
+    }
+    let pw_off = VAULT_HEADER_LEN;
+    let mut pw_nonce = [0u8; NONCE_LEN];
+    pw_nonce.copy_from_slice(&raw[pw_off..pw_off + NONCE_LEN]);
+    let mut pw_wrapped = [0u8; WRAPPED_KEY_LEN];
+    pw_wrapped.copy_from_slice(&raw[pw_off + NONCE_LEN..pw_off + V2_PW_SLOT_LEN]);
+
+    let flag_off = pw_off + V2_PW_SLOT_LEN;
+    match raw[flag_off] {
+        0 => Ok((pw_nonce, pw_wrapped, None, flag_off + 1)),
+        1 => {
+            let rec_off = flag_off + 1;
+            let env_end = rec_off + V2_REC_SLOT_LEN;
+            if raw.len() < env_end + MIN_CIPHERTEXT_LEN {
+                return Err(VaultError::Corrupted(
+                    "v2 vault file truncated inside recovery slot".to_owned(),
+                ));
+            }
+            let mut salt = [0u8; SALT_LEN];
+            salt.copy_from_slice(&raw[rec_off..rec_off + SALT_LEN]);
+            let mut wrap_nonce = [0u8; NONCE_LEN];
+            wrap_nonce.copy_from_slice(&raw[rec_off + SALT_LEN..rec_off + SALT_LEN + NONCE_LEN]);
+            let mut wrapped_mk = [0u8; WRAPPED_KEY_LEN];
+            wrapped_mk.copy_from_slice(&raw[rec_off + SALT_LEN + NONCE_LEN..env_end]);
+            Ok((
+                pw_nonce,
+                pw_wrapped,
+                Some(RecoverySlot {
+                    salt,
+                    wrap_nonce,
+                    wrapped_mk,
+                }),
+                env_end,
+            ))
+        }
+        other => Err(VaultError::Corrupted(format!(
+            "invalid v2 recovery slot flag {other}"
+        ))),
+    }
+}
+
+fn decrypt_vault_bytes(
+    raw: &[u8],
+    password: &[u8],
+    cached_kdf: Option<(&[u8; SALT_LEN], KdfParams, &[u8; KEY_LEN])>,
+) -> Result<OpenedVaultData, VaultError> {
+    if raw.len() < VAULT_HEADER_LEN + MIN_CIPHERTEXT_LEN {
+        return Err(VaultError::Corrupted(
+            "vault file shorter than header + AEAD tag".to_owned(),
+        ));
+    }
+    let header = VaultHeader::from_bytes(&raw[..VAULT_HEADER_LEN])?;
+    let kek = if let Some((salt, params, cached_key)) = cached_kdf
+        && *salt == header.salt
+        && params == header.kdf_params
+    {
+        Zeroizing::new(*cached_key)
+    } else {
+        derive_key_argon2id(password, &header.salt, header.kdf_params)?
+    };
+
+    if header.version == VAULT_FORMAT_VERSION {
+        let header_bytes = &raw[..VAULT_HEADER_LEN];
+        let ciphertext = &raw[VAULT_HEADER_LEN..];
+        let plaintext = decrypt_xchacha20_poly1305(&kek, &header.nonce, header_bytes, ciphertext)?;
+        let payload: VaultPayload = ciborium::from_reader(plaintext.as_slice())
+            .map_err(|err| VaultError::Encoding(err.to_string()))?;
+        return Ok(OpenedVaultData {
+            header,
+            master_key: Zeroizing::new(*kek),
+            kek,
+            recovery_slot: None,
+            payload,
+        });
+    }
+
+    let (pw_nonce, pw_wrapped, recovery_slot, env_len) = parse_v2_slots(raw)?;
+    let mk_vec = decrypt_xchacha20_poly1305(&kek, &pw_nonce, AAD_V2_PW_SLOT, &pw_wrapped)?;
+    let mk_arr: [u8; KEY_LEN] = mk_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::Corrupted("unwrapped master key length mismatch".to_owned()))?;
+    let master_key = Zeroizing::new(mk_arr);
+
+    let plaintext =
+        decrypt_xchacha20_poly1305(&master_key, &header.nonce, &raw[..env_len], &raw[env_len..])?;
+    let payload: VaultPayload = ciborium::from_reader(plaintext.as_slice())
+        .map_err(|err| VaultError::Encoding(err.to_string()))?;
+    Ok(OpenedVaultData {
+        header,
+        kek,
+        master_key,
+        recovery_slot,
+        payload,
+    })
+}
+
+fn decrypt_vault_bytes_with_recovery(
+    raw: &[u8],
+    normalized_phrase: &[u8],
+) -> Result<OpenedVaultData, VaultError> {
+    if raw.len() < VAULT_HEADER_LEN + MIN_CIPHERTEXT_LEN {
+        return Err(VaultError::Corrupted("vault file truncated".to_owned()));
+    }
+    let header = VaultHeader::from_bytes(&raw[..VAULT_HEADER_LEN])?;
+    if header.version != VAULT_FORMAT_VERSION_V2 {
+        return Err(VaultError::Corrupted(
+            "this vault does not have a 24-word recovery key configured".to_owned(),
+        ));
+    }
+    let (_pw_nonce, _pw_wrapped, recovery_slot, env_len) = parse_v2_slots(raw)?;
+    let Some(rec) = recovery_slot else {
+        return Err(VaultError::Corrupted(
+            "this vault does not have a 24-word recovery key configured".to_owned(),
+        ));
+    };
+    let rec_kek = derive_key_argon2id(normalized_phrase, &rec.salt, header.kdf_params)?;
+    let mk_vec =
+        decrypt_xchacha20_poly1305(&rec_kek, &rec.wrap_nonce, AAD_V2_REC_SLOT, &rec.wrapped_mk)?;
+    let mk_arr: [u8; KEY_LEN] = mk_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| VaultError::Corrupted("unwrapped master key length mismatch".to_owned()))?;
+    let master_key = Zeroizing::new(mk_arr);
+
+    let plaintext =
+        decrypt_xchacha20_poly1305(&master_key, &header.nonce, &raw[..env_len], &raw[env_len..])?;
+    let payload: VaultPayload = ciborium::from_reader(plaintext.as_slice())
+        .map_err(|err| VaultError::Encoding(err.to_string()))?;
+    Ok(OpenedVaultData {
+        header,
+        kek: Zeroizing::new([0u8; KEY_LEN]),
+        master_key,
+        recovery_slot: Some(rec),
+        payload,
+    })
+}
+
 fn decrypt_vault_file(
     path: &Path,
     password: &[u8],
     cached_kdf: Option<(&[u8; SALT_LEN], KdfParams, &[u8; KEY_LEN])>,
-) -> Result<(VaultHeader, Zeroizing<[u8; KEY_LEN]>, VaultPayload), VaultError> {
+) -> Result<OpenedVaultData, VaultError> {
     let meta = fs::metadata(path).map_err(|_| VaultError::NotFound(path.to_path_buf()))?;
     if !meta.is_file() {
         return Err(VaultError::NotFound(path.to_path_buf()));
@@ -1417,29 +1729,7 @@ fn decrypt_vault_file(
         )));
     }
     let raw = fs::read(path)?;
-    if raw.len() < VAULT_HEADER_LEN + MIN_CIPHERTEXT_LEN {
-        return Err(VaultError::Corrupted(
-            "vault file shorter than header + AEAD tag".to_owned(),
-        ));
-    }
-
-    let header_bytes = &raw[..VAULT_HEADER_LEN];
-    let ciphertext = &raw[VAULT_HEADER_LEN..];
-    let header = VaultHeader::from_bytes(header_bytes)?;
-
-    let kek = if let Some((salt, params, cached_key)) = cached_kdf
-        && *salt == header.salt
-        && params == header.kdf_params
-    {
-        Zeroizing::new(*cached_key)
-    } else {
-        derive_key_argon2id(password, &header.salt, header.kdf_params)?
-    };
-
-    let plaintext = decrypt_xchacha20_poly1305(&kek, &header.nonce, header_bytes, ciphertext)?;
-    let payload: VaultPayload = ciborium::from_reader(plaintext.as_slice())
-        .map_err(|err| VaultError::Encoding(err.to_string()))?;
-    Ok((header, kek, payload))
+    decrypt_vault_bytes(&raw, password, cached_kdf)
 }
 
 fn write_config_file(usb_root: &Path, config: &VaultConfig) -> Result<(), VaultError> {
@@ -1858,5 +2148,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn optional_24_word_recovery_kit_unlock_reset_and_revocation() {
+        let dir = temp_dir("recovery-v2");
+        let mut vault = UnlockedVault::init(
+            &dir,
+            b"original-master-pw",
+            Some("Recovery Vault".to_owned()),
+            KdfParams::fast_for_tests(),
+        )
+        .expect("init v1");
+        assert!(!vault.has_recovery_key());
+
+        let kp = Es256KeyPair::generate();
+        vault
+            .add_credential(StoredCredential {
+                id: random_bytes::<32>().to_vec(),
+                rp_id: "github.com".to_owned(),
+                rp_name: Some("GitHub".to_owned()),
+                rp_id_hash: sha256(b"github.com"),
+                user_id: b"u1".to_vec(),
+                user_name: Some("alice@example.com".to_owned()),
+                user_display_name: None,
+                note: Some("Primary".to_owned()),
+                algorithm: CredentialAlgorithm::Es256,
+                private_key: *kp.private_bytes(),
+                hmac_secret: None,
+                discoverable: true,
+                sign_count: 3,
+                created_at_unix: now_unix(),
+                last_used_at_unix: None,
+            })
+            .expect("add cred");
+
+        let phrase = vault.enable_recovery_key().expect("enable recovery");
+        assert!(vault.has_recovery_key());
+        assert_eq!(phrase.split_whitespace().count(), 24);
+        drop(vault);
+
+        let opened = UnlockedVault::open(&dir, b"original-master-pw").expect("open v2");
+        assert!(opened.has_recovery_key());
+        assert_eq!(opened.credential_count(), 1);
+        drop(opened);
+
+        let recovered = UnlockedVault::recover_with_phrase(&dir, &phrase, b"brand-new-master-pw")
+            .expect("recover with phrase");
+        assert_eq!(recovered.credential_count(), 1);
+        assert_eq!(
+            recovered.list_credentials()[0].note.as_deref(),
+            Some("Primary")
+        );
+        drop(recovered);
+
+        assert!(UnlockedVault::open(&dir, b"original-master-pw").is_err());
+        let mut reopened = UnlockedVault::open(&dir, b"brand-new-master-pw").expect("open new pw");
+
+        reopened.disable_recovery_key().expect("disable recovery");
+        assert!(!reopened.has_recovery_key());
+        drop(reopened);
+        assert!(
+            UnlockedVault::recover_with_phrase(&dir, &phrase, b"attacker-pw").is_err(),
+            "revoked recovery phrase must be rejected"
+        );
+        let final_open = UnlockedVault::open(&dir, b"brand-new-master-pw").expect("still works");
+        assert_eq!(final_open.credential_count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

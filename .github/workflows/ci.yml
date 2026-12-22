@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
-    name: Format, Clippy & Test (Linux)
+  linux:
+    name: Linux (fmt, pedantic Clippy, tests & release)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (SHA-256)
@@ -49,3 +49,48 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --release -p pass2key-cli -p pass2key-ui -p pass2key-daemon
+
+  macos:
+    name: macOS (tests & build)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository (SHA-256)
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout FETCH_HEAD
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run cross-platform tests
+        run: cargo test -p pass2key-core -p pass2key-crypto -p pass2key-vault -p pass2key-ctap -p pass2key-usb -p pass2key-cli -p pass2key-ui
+
+      - name: Build CLI and UI
+        run: cargo build --release -p pass2key-cli -p pass2key-ui
+
+  windows:
+    name: Windows (tests & build)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (SHA-256)
+        shell: bash
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout FETCH_HEAD
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run cross-platform tests
+        run: cargo test -p pass2key-core -p pass2key-crypto -p pass2key-vault -p pass2key-ctap -p pass2key-usb -p pass2key-cli -p pass2key-ui
+
+      - name: Build CLI and UI
+        run: cargo build --release -p pass2key-cli -p pass2key-ui

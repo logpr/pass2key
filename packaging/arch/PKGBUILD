@@ -1,9 +1,9 @@
 # Maintainer: pass2key contributors
 pkgname=pass2key
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="USB-based virtual FIDO2 authenticator written in Rust for Linux"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://github.com/logpr/pass2key"
 license=('MIT')
 depends=('systemd-libs' 'libfido2' 'polkit')

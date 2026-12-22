@@ -29,9 +29,10 @@ use crate::backend::{
     UiRuntimeState, is_hyprland_session, remove_ui_sock, send_desktop_notification,
     spawn_folder_picker, spawn_host_and_daemon_checks, spawn_hyprland_auto_float,
     spawn_hyprland_hide_to_background, spawn_init_vault, spawn_lock_and_eject_usb,
-    spawn_pkexec_uhid_setup, spawn_restore_backup, spawn_toggle_autostart_daemon,
-    spawn_ui_ipc_server, spawn_unlock_vault, spawn_usb_and_path_scan, spawn_usb_hotplug_notifier,
-    try_focus_existing_ui_instance, write_ui_state_async,
+    spawn_pkexec_uhid_setup, spawn_recover_with_phrase, spawn_restore_backup,
+    spawn_toggle_autostart_daemon, spawn_ui_ipc_server, spawn_unlock_vault,
+    spawn_usb_and_path_scan, spawn_usb_hotplug_notifier, try_focus_existing_ui_instance,
+    write_ui_state_async,
 };
 use crate::desktop::{TrayHandle, spawn_logind_lock_watcher, spawn_sni_tray};
 use crate::theme::{
@@ -55,6 +56,7 @@ enum VaultOpKind {
     Unlock,
     Init,
     Restore,
+    Recover,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,7 @@ struct PasskeyEditDraft {
     note: String,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Pass2KeyApp {
     active_tab: NavTab,
     prefs: UiPrefs,
@@ -93,6 +96,8 @@ struct Pass2KeyApp {
     path_probe: PathProbe,
     password_input: String,
     password_confirm: String,
+    recovery_mode: bool,
+    recovery_phrase_input: String,
     label_input: String,
     form_error: Option<String>,
     restore_error: Option<String>,
@@ -154,6 +159,8 @@ impl Pass2KeyApp {
             path_probe: PathProbe::default(),
             password_input: String::new(),
             password_confirm: String::new(),
+            recovery_mode: false,
+            recovery_phrase_input: String::new(),
             label_input: "pass2key USB".to_owned(),
             form_error: None,
             restore_error: None,
@@ -201,7 +208,41 @@ impl Pass2KeyApp {
     fn clear_password_fields(&mut self) {
         self.password_input.zeroize();
         self.password_confirm.zeroize();
+        self.recovery_phrase_input.zeroize();
         self.settings.clear_secrets();
+    }
+
+    fn start_recovery_unlock(&mut self, ctx: &egui::Context) {
+        if self.vault_op_rx.is_some() {
+            return;
+        }
+        self.form_error = None;
+        if !self.path_probe.is_dir {
+            self.form_error = Some("Geçerli bir USB veya dizin seçin.".to_owned());
+            return;
+        }
+        if self.recovery_phrase_input.split_whitespace().count() != 24 {
+            self.form_error = Some("24 kelimelik kurtarma ifadesinin tamamını girin.".to_owned());
+            return;
+        }
+        if self.password_input.len() < 8 {
+            self.form_error = Some("Yeni ana parola en az 8 karakter olmalıdır.".to_owned());
+            return;
+        }
+        if self.password_input != self.password_confirm {
+            self.form_error = Some("Yeni parolalar eşleşmiyor.".to_owned());
+            return;
+        }
+        let phrase = Zeroizing::new(std::mem::take(&mut self.recovery_phrase_input));
+        let new_pw = Zeroizing::new(std::mem::take(&mut self.password_input));
+        self.password_confirm.zeroize();
+        let rx = spawn_recover_with_phrase(
+            PathBuf::from(&self.path_probe.path),
+            phrase,
+            new_pw,
+            ctx.clone(),
+        );
+        self.vault_op_rx = Some((VaultOpKind::Recover, rx));
     }
 
     fn start_unlock(&mut self, ctx: &egui::Context) {
@@ -326,7 +367,11 @@ impl Pass2KeyApp {
                     self.session = Some(session);
                     self.path_probe.has_vault = true;
                     self.path_probe.vault_label = Some(lbl);
-                    if kind == VaultOpKind::Unlock || kind == VaultOpKind::Restore {
+                    if kind == VaultOpKind::Unlock
+                        || kind == VaultOpKind::Restore
+                        || kind == VaultOpKind::Recover
+                    {
+                        self.recovery_mode = false;
                         self.active_tab = NavTab::Passkeys;
                     } else {
                         self.trigger_usb_scan(ctx);
@@ -455,6 +500,10 @@ impl Pass2KeyApp {
                 UiIpcCommand::Lock => {
                     self.lock_active_session();
                 }
+                UiIpcCommand::Quit => {
+                    self.allow_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
 
@@ -512,7 +561,7 @@ impl Pass2KeyApp {
             } else {
                 "Kasa Kilitli • Sol tık: Aç".to_owned()
             };
-            self.tray.set_status_text(&tray_text);
+            self.tray.set_status(current.unlocked, &tray_text);
             self.last_published_state = Some(current.clone());
             self.last_state_publish = Instant::now();
             write_ui_state_async(current);
@@ -909,28 +958,100 @@ impl Pass2KeyApp {
                 ui.label(RichText::new(vault_label).size(12.5).color(GH_GREEN_BRIGHT));
             });
 
-            ui.add_space(16.0);
-            ui.label(RichText::new("Ana Parola").size(11.5).color(TEXT_SECONDARY));
-            ui.add_space(2.0);
-            let pw_resp = styled_input(
-                ui,
-                &mut self.password_input,
-                "Kasa ana parolasını girin",
-                true,
-            );
-
-            if let Some(ref err) = self.form_error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).size(11.5).color(ACCENT_RED));
-            }
-
             ui.add_space(14.0);
-            let enter = pw_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let label = if busy { "Açılıyor…" } else { "Kilidi Aç" };
-            if (primary_button(ui, label, 0.0).clicked() || enter) && !busy {
-                self.start_unlock(ctx);
+            if self.recovery_mode {
+                self.render_recovery_unlock_fields(ui, ctx, busy);
+            } else {
+                ui.label(RichText::new("Ana Parola").size(11.5).color(TEXT_SECONDARY));
+                ui.add_space(2.0);
+                let pw_resp = styled_input(
+                    ui,
+                    &mut self.password_input,
+                    "Kasa ana parolasını girin",
+                    true,
+                );
+
+                if let Some(ref err) = self.form_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).size(11.5).color(ACCENT_RED));
+                }
+
+                ui.add_space(14.0);
+                let enter = pw_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let label = if busy { "Açılıyor…" } else { "Kilidi Aç" };
+                if (primary_button(ui, label, 0.0).clicked() || enter) && !busy {
+                    self.start_unlock(ctx);
+                }
             }
         });
+
+        ui.add_space(8.0);
+        ui.vertical_centered(|ui| {
+            let toggle_txt = if self.recovery_mode {
+                "← Ana parola ile kilidi aç"
+            } else {
+                "Parolamı unuttum • 24 kelimelik kurtarma anahtarıyla aç"
+            };
+            let link = ui.add(
+                egui::Button::new(RichText::new(toggle_txt).size(11.5).color(TEXT_MUTED))
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE),
+            );
+            if link.clicked() {
+                self.recovery_mode = !self.recovery_mode;
+                self.form_error = None;
+                self.clear_password_fields();
+            }
+        });
+    }
+
+    fn render_recovery_unlock_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        busy: bool,
+    ) {
+        ui.label(
+            RichText::new("24 Kelimelik Kurtarma İfadesi (BIP-39)")
+                .size(11.5)
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(2.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.recovery_phrase_input)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .hint_text("24 kelimeyi boşlukla ayırarak girin…")
+                .margin(Margin::symmetric(10, 8)),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Yeni Ana Parola (en az 8 karakter)")
+                .size(11.5)
+                .color(TEXT_SECONDARY),
+        );
+        let _ = styled_input(ui, &mut self.password_input, "Yeni ana parola", true);
+        ui.add_space(6.0);
+        let confirm_resp = styled_input(
+            ui,
+            &mut self.password_confirm,
+            "Yeni ana parola tekrar",
+            true,
+        );
+        if let Some(ref err) = self.form_error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err).size(11.5).color(ACCENT_RED));
+        }
+        ui.add_space(12.0);
+        let enter = confirm_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let lbl = if busy {
+            "Kurtarılıyor…"
+        } else {
+            "Kurtar ve Yeni Parolayı Kaydet"
+        };
+        if (primary_button(ui, lbl, 0.0).clicked() || enter) && !busy {
+            self.start_recovery_unlock(ctx);
+        }
     }
 
     fn render_create_only_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

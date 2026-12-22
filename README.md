@@ -35,9 +35,33 @@ Browsers work out of the box with default flags.
 
 ## Quick start
 
-### Option 1: Build from source
+### One-click install (recommended)
 
-Requirements: Rust toolchain (`1.88+`), Linux kernel with `uhid`, and `libfido2` (optional, for `fido2-token` diagnostics).
+**Linux (Arch, Omarchy, Ubuntu, Debian, Fedora, openSUSE, NixOS — `x86_64` & `aarch64`) & macOS (`arm64`):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/logpr/pass2key/main/packaging/install.sh | sh
+```
+
+**Windows (`x86_64` PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/logpr/pass2key/main/packaging/install.ps1 | iex
+```
+
+Both installers verify `SHA256SUMS.txt` before installing. On Linux, `install.sh` also installs the scoped `/dev/uhid` `udev` rule, desktop entry, icon, and `systemd --user` service automatically.
+
+### Platform support
+
+| Platform | USB vault, CLI, GUI, sync, backup & 24-word recovery | Virtual FIDO2 HID (browser passkeys) |
+| --- | --- | --- |
+| Linux (`x86_64`, `aarch64`) | Native | Native via `/dev/uhid` |
+| macOS (`arm64`) | Native | Requires Apple-signed `IOHIDUserDevice` entitlement (roadmap) |
+| Windows (`x86_64`) | Native | Requires Microsoft-signed VHF driver (roadmap) |
+
+### Option 2: Build from source
+
+Requirements: Rust toolchain (`1.85+`), Linux kernel with `uhid` (for virtual FIDO2), and `libfido2` (optional, for `fido2-token` diagnostics).
 
 ```bash
 git clone https://github.com/logpr/pass2key.git
@@ -47,14 +71,14 @@ cargo build --release -p pass2key-cli -p pass2key-ui -p pass2key-daemon
 
 The binaries are built at `target/release/pass2key`, `target/release/pass2key-ui`, and `target/release/pass2key-daemon`.
 
-### Option 2: Arch Linux / Omarchy package
+### Option 3: Arch Linux / Omarchy package
+
+Build from source (`PKGBUILD`) or install prebuilt binaries (`PKGBUILD-bin`):
 
 ```bash
 cd packaging/arch
 makepkg -si
 ```
-
-This installs all three binaries, the `/dev/uhid` udev rule, the `systemd --user` service, the Waybar helper, the desktop entry, and the application icon.
 
 ### One-time `/dev/uhid` permission
 
@@ -87,21 +111,24 @@ pass2key-ui
 - Closing the window hides `pass2key-ui` to the background so the virtual FIDO2 key stays active while unlocked and ready to reopen immediately. Launching `pass2key-ui` again brings the existing window forward. To exit completely, use **Ayarlar → Uygulamadan Çık**.
 - WebAuthn prompts appear both in the window and as interactive desktop notifications (`Onayla` / `Reddet`). Resolving a request in the app immediately dismisses the desktop notification.
 - Account emails in the **Passkeys** tab are masked by default (`w******`) to prevent shoulder surfing, with a header toggle to reveal them when needed. Each entry can be edited inline to update its account label or attach an encrypted note.
-- A native `StatusNotifierItem` (SNI) system tray icon works across Waybar, KDE Plasma, GNOME AppIndicator, and Swaybar (left-click restores the window, middle-click locks and zeroizes the vault immediately).
+- A native `StatusNotifierItem` (SNI) + `com.canonical.dbusmenu` system tray icon works across Waybar, KDE Plasma, GNOME AppIndicator, and Swaybar (left-click opens, middle-click locks, right-click opens the full menu).
 - Locking your screen (`hyprlock` / `loginctl lock-session` / `ScreenSaver`) or suspending the system (`systemd-logind` `PrepareForSleep`) automatically locks the vault and zeroizes memory.
+- Optional 24-word BIP-39 emergency recovery kits can be enabled or revoked anytime in **Ayarlar → Güvenlik & Kasa**.
 - On Hyprland, the window auto-floats and stays freely resizable (`Super + Right-Click`). Optional window rules are included in [packaging/hypr/pass2key.conf](packaging/hypr/pass2key.conf).
 
-## OpenSSH (`ed25519-sk`)
+## OpenSSH (`ed25519-sk`) & Linux `sudo` (`pam-u2f`)
 
-With your USB vault unlocked in `pass2key-ui` or `pass2key start`, create an `Ed25519` FIDO2 SSH key directly on the USB vault:
+With your USB vault unlocked in `pass2key-ui` or `pass2key start`:
 
 ```bash
+# Create an Ed25519 FIDO2 SSH key directly on the USB vault
 pass2key ssh-keygen --resident
-# or invoke OpenSSH directly:
-ssh-keygen -t ed25519-sk -O resident -f ~/.ssh/id_ed25519_sk
+
+# Register pass2key for Linux sudo / Polkit via pam-u2f
+pass2key pam-setup
 ```
 
-Each SSH login triggers an explicit user presence confirmation prompt in `pass2key`.
+Each SSH login or `sudo` prompt triggers an explicit user presence confirmation in `pass2key`.
 
 ## CLI reference
 
@@ -116,14 +143,19 @@ pass2key credentials remove --vault /run/media/$USER/MYUSB --id <hex-prefix>
 pass2key backup --vault /run/media/$USER/MYUSB --output ~/pass2key-backup.p2k
 pass2key restore --backup ~/pass2key-backup.p2k --target /run/media/$USER/NEWUSB
 pass2key sync --vault /run/media/$USER/USB1 --target /run/media/$USER/USB2
+pass2key recovery generate --vault /run/media/$USER/MYUSB
+pass2key recovery recover --vault /run/media/$USER/MYUSB
+pass2key recovery disable --vault /run/media/$USER/MYUSB
 pass2key ssh-keygen --resident
+pass2key pam-setup
 pass2key verify --vault /run/media/$USER/MYUSB
 pass2key config --vault /run/media/$USER/MYUSB --auto-lock-secs 300
-pass2key lock       # Lock and zeroize the running pass2key-ui session
-pass2key unlock     # Restore or launch pass2key-ui
-pass2key status     # Query pass2key-daemon live status
-pass2key stop       # Stop pass2key-daemon
-pass2key doctor     # Inspect /dev/uhid, udev, libfido2, and browsers
+pass2key lock         # Lock and zeroize the running pass2key-ui session
+pass2key unlock       # Restore or launch pass2key-ui
+pass2key status       # Query pass2key-daemon live status
+pass2key stop         # Stop pass2key-daemon
+pass2key update-check # Check GitHub Releases on demand (zero telemetry)
+pass2key doctor       # Inspect /dev/uhid, udev, libfido2, and browsers
 pass2key version
 ```
 

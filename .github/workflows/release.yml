@@ -12,9 +12,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release-linux-x86_64:
-    name: Build & Publish Linux x86_64 Release
-    runs-on: ubuntu-latest
+  build-linux:
+    name: Build Linux (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository (SHA-256)
         run: |
@@ -41,23 +49,109 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked -p pass2key-cli -p pass2key-ui -p pass2key-daemon
 
-      - name: Package release archive & SHA256SUMS
+      - name: Package tarball
         run: |
           TAG="${GITHUB_REF_NAME}"
-          STAGE="pass2key-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir -p "${STAGE}/bin" "${STAGE}/packaging"
+          STAGE="pass2key-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/packaging" dist
           cp target/release/pass2key "${STAGE}/bin/"
           cp target/release/pass2key-ui "${STAGE}/bin/"
           cp target/release/pass2key-daemon "${STAGE}/bin/"
           cp -r packaging/* "${STAGE}/packaging/"
           cp README.md SECURITY.md LICENSE "${STAGE}/"
-          tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          sha256sum "${STAGE}.tar.gz" > SHA256SUMS.txt
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  build-macos:
+    name: Build macOS (aarch64-apple-darwin)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository (SHA-256)
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout FETCH_HEAD
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p pass2key-cli -p pass2key-ui
+
+      - name: Package tarball
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          STAGE="pass2key-${TAG}-aarch64-apple-darwin"
+          mkdir -p "${STAGE}/bin" dist
+          cp target/release/pass2key "${STAGE}/bin/"
+          cp target/release/pass2key-ui "${STAGE}/bin/"
+          cp README.md SECURITY.md LICENSE "${STAGE}/"
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64-apple-darwin
+          path: dist/*
+
+  build-windows:
+    name: Build Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (SHA-256)
+        shell: bash
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.ref }}"
+          git checkout FETCH_HEAD
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p pass2key-cli -p pass2key-ui
+
+      - name: Package zip archive
+        shell: pwsh
+        run: |
+          $Tag = $env:GITHUB_REF_NAME
+          $Stage = "pass2key-$Tag-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path "$Stage\bin", "dist" | Out-Null
+          Copy-Item "target\release\pass2key.exe" "$Stage\bin\"
+          Copy-Item "target\release\pass2key-ui.exe" "$Stage\bin\"
+          Copy-Item "README.md", "SECURITY.md", "LICENSE" "$Stage\"
+          Compress-Archive -Path $Stage -DestinationPath "dist\$Stage.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: dist/*
+
+  publish:
+    name: Publish Multi-Platform GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            pass2key-*-x86_64-unknown-linux-gnu.tar.gz
-            SHA256SUMS.txt
+          files: release-files/*

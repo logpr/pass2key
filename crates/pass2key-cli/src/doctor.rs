@@ -1,8 +1,11 @@
 //! System diagnostics for `pass2key doctor`.
 
 use std::env;
+#[cfg(target_os = "linux")]
 use std::fs::{self, OpenOptions};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use serde::Serialize;
@@ -42,9 +45,10 @@ pub struct DoctorReport {
     pub checks: Vec<DiagnosticCheck>,
 }
 
-/// Run all Phase 1 system diagnostics.
+/// Run all system diagnostics for the current host OS.
 #[must_use]
 pub fn run_diagnostics() -> DoctorReport {
+    #[cfg(target_os = "linux")]
     let checks = vec![
         check_uhid_device(),
         check_uhid_udev_rule(),
@@ -54,6 +58,9 @@ pub fn run_diagnostics() -> DoctorReport {
         check_desktop_session(),
     ];
 
+    #[cfg(not(target_os = "linux"))]
+    let checks = vec![check_non_linux_platform(), check_browsers()];
+
     let ready_for_phase1 = !checks.iter().any(|c| c.status == CheckStatus::Fail);
     DoctorReport {
         ready_for_phase1,
@@ -61,6 +68,25 @@ pub fn run_diagnostics() -> DoctorReport {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn check_non_linux_platform() -> DiagnosticCheck {
+    let os = env::consts::OS;
+    let detail = if os == "windows" {
+        "Windows detected: portable USB vault management, backup, sync, and 24-word recovery work natively. Virtual FIDO2 HID requires a Microsoft-signed VHF driver (not yet bundled)."
+    } else if os == "macos" {
+        "macOS detected: portable USB vault management, backup, sync, and 24-word recovery work natively. Virtual FIDO2 HID requires an Apple-signed IOHIDUserDevice entitlement."
+    } else {
+        "Non-Linux platform: portable USB vault management works natively; virtual FIDO2 UHID requires Linux /dev/uhid."
+    };
+    DiagnosticCheck {
+        name: "virtual_fido2_hid",
+        status: CheckStatus::Warn,
+        detail: detail.to_owned(),
+        remediation: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn check_uhid_device() -> DiagnosticCheck {
     let path = Path::new("/dev/uhid");
     let Ok(meta) = fs::metadata(path) else {
@@ -106,6 +132,7 @@ fn check_uhid_device() -> DiagnosticCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_uhid_udev_rule() -> DiagnosticCheck {
     let rule_path = Path::new("/etc/udev/rules.d/70-pass2key-uhid.rules");
     if rule_path.exists() {
@@ -128,6 +155,7 @@ fn check_uhid_udev_rule() -> DiagnosticCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_systemd_fido_rules() -> DiagnosticCheck {
     let fido_id = Path::new("/usr/lib/udev/rules.d/60-fido-id.rules").exists();
     let uaccess = Path::new("/usr/lib/udev/rules.d/70-uaccess.rules").exists();
@@ -152,6 +180,7 @@ fn check_systemd_fido_rules() -> DiagnosticCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_libfido2() -> DiagnosticCheck {
     if find_in_path("fido2-token").is_some() {
         DiagnosticCheck {
@@ -205,6 +234,7 @@ fn check_browsers() -> DiagnosticCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_desktop_session() -> DiagnosticCheck {
     let wayland = env::var("WAYLAND_DISPLAY").ok();
     let hypr = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();

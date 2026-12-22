@@ -3,23 +3,32 @@
 //! eject (`udisksctl`), encrypted backup/restore, PIN/password ops, and systemd helper.
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
 use pass2key_core::DeviceIdentity;
-use pass2key_ctap::{
-    ConsentDecision, ConsentOperation, ConsentRequest, UserPresencePrompt, VaultAuthenticator,
-};
+use pass2key_ctap::{ConsentDecision, ConsentRequest};
+#[cfg(target_os = "linux")]
+use pass2key_ctap::{ConsentOperation, UserPresencePrompt, VaultAuthenticator};
+#[cfg(target_os = "linux")]
 use pass2key_hid::session::{UhidSessionConfig, run_uhid_session};
 use pass2key_usb::{
     UsbStorageDevice, UsbWatcher, is_vault_still_present, list_usb_storage_devices,
@@ -28,8 +37,22 @@ use pass2key_vault::{
     CredentialSummary, SyncReport, UnlockedVault, VaultKdfParams, create_encrypted_backup,
     has_vault, inspect_vault, restore_encrypted_backup,
 };
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(target_os = "linux")]
+use tracing::warn;
 use zeroize::Zeroizing;
+
+fn set_private_mode(path: &Path, is_dir: bool) {
+    #[cfg(unix)]
+    {
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, is_dir);
+    }
+}
 
 /// Active WebAuthn user presence prompt sent from the CTAP2 worker to the UI.
 #[derive(Debug)]
@@ -85,6 +108,16 @@ impl Default for UiPrefs {
 
 impl UiPrefs {
     fn file_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        if let Some(appdata) = env::var_os("APPDATA")
+            && !appdata.is_empty()
+        {
+            return Some(PathBuf::from(appdata).join("pass2key").join("ui.toml"));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = env::var_os("HOME") {
+            return Some(PathBuf::from(home).join("Library/Application Support/pass2key/ui.toml"));
+        }
         if let Some(xdg) = env::var_os("XDG_CONFIG_HOME")
             && !xdg.is_empty()
         {
@@ -117,11 +150,11 @@ impl UiPrefs {
             .spawn(move || {
                 if let Some(parent) = path.parent() {
                     let _ = fs::create_dir_all(parent);
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                    set_private_mode(parent, true);
                 }
                 let tmp = path.with_extension("toml.tmp");
                 if fs::write(&tmp, text.as_bytes()).is_ok() {
-                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                    set_private_mode(&tmp, false);
                     let _ = fs::rename(&tmp, &path);
                 }
             });
@@ -144,13 +177,15 @@ pub fn ui_state_path() -> PathBuf {
     ui_runtime_dir().join("ui-state.json")
 }
 
-/// Commands accepted over `$XDG_RUNTIME_DIR/pass2key/ui.sock`.
+/// Commands accepted over `$XDG_RUNTIME_DIR/pass2key/ui.sock` and the SNI tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiIpcCommand {
     /// Restore and focus the `pass2key-ui` window.
     Show,
     /// Immediately lock and zeroize the active vault session (`pass2key lock`).
     Lock,
+    /// Exit the `pass2key-ui` process cleanly (triggered from tray right-click menu).
+    Quit,
 }
 
 /// Non-secret live UI/UHID snapshot written atomically to `$XDG_RUNTIME_DIR/pass2key/ui-state.json`
@@ -174,13 +209,13 @@ pub fn write_ui_state_async(state: UiRuntimeState) {
             if fs::create_dir_all(&dir).is_err() {
                 return;
             }
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            set_private_mode(&dir, true);
             let path = ui_state_path();
             let tmp = dir.join("ui-state.json.tmp");
             if let Ok(json) = serde_json::to_vec(&state)
                 && fs::write(&tmp, &json).is_ok()
             {
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                set_private_mode(&tmp, false);
                 let _ = fs::rename(&tmp, &path);
             }
         });
@@ -188,6 +223,7 @@ pub fn write_ui_state_async(state: UiRuntimeState) {
 
 /// If another `pass2key-ui` instance is already running (e.g. hidden in background),
 /// ask it to show and focus its window.
+#[cfg(unix)]
 #[must_use]
 pub fn try_focus_existing_ui_instance() -> bool {
     let sock = ui_sock_path();
@@ -204,8 +240,15 @@ pub fn try_focus_existing_ui_instance() -> bool {
     reader.read_line(&mut line).is_ok() && line.trim() == "ok"
 }
 
+#[cfg(not(unix))]
+#[must_use]
+pub const fn try_focus_existing_ui_instance() -> bool {
+    false
+}
+
 /// Bind `$XDG_RUNTIME_DIR/pass2key/ui.sock` (`0600`) so launching `pass2key-ui`
 /// again restores the background window and `pass2key lock` locks the session.
+#[cfg(unix)]
 pub fn spawn_ui_ipc_server(tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: egui::Context) {
     let _ = std::thread::Builder::new()
         .name("pass2key-ui-ipc".to_owned())
@@ -214,13 +257,13 @@ pub fn spawn_ui_ipc_server(tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: egui::Co
             if fs::create_dir_all(&dir).is_err() {
                 return;
             }
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            set_private_mode(&dir, true);
             let sock = ui_sock_path();
             let _ = fs::remove_file(&sock);
             let Ok(listener) = UnixListener::bind(&sock) else {
                 return;
             };
-            let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+            set_private_mode(&sock, false);
 
             for incoming in listener.incoming().flatten() {
                 let mut stream = incoming;
@@ -246,6 +289,9 @@ pub fn spawn_ui_ipc_server(tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: egui::Co
             }
         });
 }
+
+#[cfg(not(unix))]
+pub fn spawn_ui_ipc_server(_tx: mpsc::Sender<UiIpcCommand>, _repaint_ctx: egui::Context) {}
 
 /// Remove the single-instance UI socket and runtime state on clean process exit.
 pub fn remove_ui_sock() {
@@ -376,12 +422,14 @@ pub(crate) fn restore_hyprland_window_blocking() {
         .status();
 }
 
+#[cfg(target_os = "linux")]
 struct GuiConsentPrompt {
     consent_tx: mpsc::Sender<PendingConsent>,
     last_activity: Arc<Mutex<Instant>>,
     repaint_ctx: egui::Context,
 }
 
+#[cfg(target_os = "linux")]
 impl UserPresencePrompt for GuiConsentPrompt {
     fn confirm(&mut self, request: &ConsentRequest, cancel: &AtomicBool) -> ConsentDecision {
         if let Ok(mut ts) = self.last_activity.lock() {
@@ -431,11 +479,13 @@ impl UserPresencePrompt for GuiConsentPrompt {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct InteractiveNotificationHandle {
     child: Arc<Mutex<Option<std::process::Child>>>,
     notif_id: Arc<AtomicU32>,
 }
 
+#[cfg(target_os = "linux")]
 impl InteractiveNotificationHandle {
     /// Immediately close the freedesktop desktop notification and terminate
     /// the waiting `notify-send` helper process so notifications never linger
@@ -454,6 +504,7 @@ impl InteractiveNotificationHandle {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn close_desktop_notification(id: u32) {
     if id == 0 {
         return;
@@ -495,6 +546,7 @@ fn close_desktop_notification(id: u32) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_interactive_consent_notification(
     request: &ConsentRequest,
     reply_tx: mpsc::Sender<ConsentDecision>,
@@ -609,6 +661,7 @@ pub struct ActiveVaultSession {
     pub uhid_error: Arc<Mutex<Option<String>>>,
     cached_unlocked: Arc<AtomicBool>,
     cached_has_pin: Arc<AtomicBool>,
+    cached_has_recovery: Arc<AtomicBool>,
     cached_creds: Arc<Mutex<Vec<CredentialSummary>>>,
     auto_lock_secs: Arc<AtomicU64>,
     last_activity: Arc<Mutex<Instant>>,
@@ -616,7 +669,9 @@ pub struct ActiveVaultSession {
     cancel_flag: Arc<AtomicBool>,
     uhid_thread: Option<JoinHandle<()>>,
     guard_thread: Option<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
     consent_tx: mpsc::Sender<PendingConsent>,
+    #[cfg(target_os = "linux")]
     repaint_ctx: egui::Context,
 }
 
@@ -629,11 +684,13 @@ impl ActiveVaultSession {
         let usb_root = unlocked.usb_root().to_path_buf();
         let label = unlocked.config().label.clone();
         let initial_has_pin = unlocked.has_pin();
+        let initial_has_recovery = unlocked.has_recovery_key();
         let initial_creds = unlocked.list_credentials();
         let auto_lock_secs = Arc::new(AtomicU64::new(unlocked.config().auto_lock_secs));
         let shared_vault = Arc::new(Mutex::new(Some(unlocked)));
         let cached_unlocked = Arc::new(AtomicBool::new(true));
         let cached_has_pin = Arc::new(AtomicBool::new(initial_has_pin));
+        let cached_has_recovery = Arc::new(AtomicBool::new(initial_has_recovery));
         let cached_creds = Arc::new(Mutex::new(initial_creds));
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -693,6 +750,8 @@ impl ActiveVaultSession {
             })
             .ok();
 
+        #[cfg(not(target_os = "linux"))]
+        let _ = consent_tx;
         let mut session = Self {
             usb_root,
             label,
@@ -701,6 +760,7 @@ impl ActiveVaultSession {
             uhid_error,
             cached_unlocked,
             cached_has_pin,
+            cached_has_recovery,
             cached_creds,
             auto_lock_secs,
             last_activity,
@@ -708,7 +768,9 @@ impl ActiveVaultSession {
             cancel_flag,
             uhid_thread: None,
             guard_thread,
+            #[cfg(target_os = "linux")]
             consent_tx,
+            #[cfg(target_os = "linux")]
             repaint_ctx,
         };
         session.try_start_uhid();
@@ -723,6 +785,8 @@ impl ActiveVaultSession {
                 Some(v) => {
                     self.cached_unlocked.store(true, Ordering::SeqCst);
                     self.cached_has_pin.store(v.has_pin(), Ordering::SeqCst);
+                    self.cached_has_recovery
+                        .store(v.has_recovery_key(), Ordering::SeqCst);
                     let creds = v.list_credentials();
                     if let Ok(mut c) = self.cached_creds.lock() {
                         *c = creds;
@@ -782,6 +846,73 @@ impl ActiveVaultSession {
         self.cached_has_pin.load(Ordering::SeqCst)
     }
 
+    #[must_use]
+    pub fn has_recovery_key(&self) -> bool {
+        self.cached_has_recovery.load(Ordering::SeqCst)
+    }
+
+    /// Enable or rotate the optional 24-word BIP-39 emergency recovery key off-thread.
+    pub fn spawn_enable_recovery_key(
+        &self,
+        ctx: egui::Context,
+    ) -> mpsc::Receiver<Result<Zeroizing<String>, String>> {
+        self.touch_activity();
+        let (tx, rx) = mpsc::channel();
+        let vault = Arc::clone(&self.vault);
+        let has_recovery = Arc::clone(&self.cached_has_recovery);
+        let _ = std::thread::Builder::new()
+            .name("pass2key-enable-recovery".to_owned())
+            .spawn(move || {
+                let res = match vault.lock() {
+                    Ok(mut guard) => match guard.as_mut() {
+                        Some(v) => match v.enable_recovery_key() {
+                            Ok(phrase) => {
+                                has_recovery.store(true, Ordering::SeqCst);
+                                Ok(phrase)
+                            }
+                            Err(e) => Err(e.to_string()),
+                        },
+                        None => Err("kasa kilitli".to_owned()),
+                    },
+                    Err(_) => Err("vault lock poisoned".to_owned()),
+                };
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+        rx
+    }
+
+    /// Revoke the optional 24-word recovery key (and rotate internal master key) off-thread.
+    pub fn spawn_disable_recovery_key(
+        &self,
+        ctx: egui::Context,
+    ) -> mpsc::Receiver<Result<(), String>> {
+        self.touch_activity();
+        let (tx, rx) = mpsc::channel();
+        let vault = Arc::clone(&self.vault);
+        let has_recovery = Arc::clone(&self.cached_has_recovery);
+        let _ = std::thread::Builder::new()
+            .name("pass2key-disable-recovery".to_owned())
+            .spawn(move || {
+                let res = match vault.lock() {
+                    Ok(mut guard) => match guard.as_mut() {
+                        Some(v) => match v.disable_recovery_key() {
+                            Ok(()) => {
+                                has_recovery.store(false, Ordering::SeqCst);
+                                Ok(())
+                            }
+                            Err(e) => Err(e.to_string()),
+                        },
+                        None => Err("kasa kilitli".to_owned()),
+                    },
+                    Err(_) => Err("vault lock poisoned".to_owned()),
+                };
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+        rx
+    }
+
     /// Persist a new CTAP2 PIN off-thread (never blocks the UI on USB `syncfs`).
     pub fn spawn_set_ctap_pin(
         &self,
@@ -814,6 +945,7 @@ impl ActiveVaultSession {
         rx
     }
 
+    #[cfg(target_os = "linux")]
     pub fn try_start_uhid(&mut self) {
         if self.uhid_running.load(Ordering::SeqCst) {
             return;
@@ -871,6 +1003,11 @@ impl ActiveVaultSession {
                 t_ctx.request_repaint();
             })
             .ok();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn try_start_uhid(&mut self) {
+        self.uhid_running.store(false, Ordering::SeqCst);
     }
 
     #[must_use]
@@ -1010,6 +1147,29 @@ impl Drop for ActiveVaultSession {
     fn drop(&mut self) {
         self.stop_and_lock_blocking();
     }
+}
+
+/// Non-blocking 24-word BIP-39 emergency recovery + new master password setup.
+pub fn spawn_recover_with_phrase(
+    path: PathBuf,
+    recovery_phrase: Zeroizing<String>,
+    new_password: Zeroizing<String>,
+    repaint_ctx: egui::Context,
+) -> mpsc::Receiver<Result<UnlockedVault, String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("pass2key-vault-recover".to_owned())
+        .spawn(move || {
+            let res = UnlockedVault::recover_with_phrase(
+                &path,
+                recovery_phrase.as_str(),
+                new_password.as_bytes(),
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            repaint_ctx.request_repaint();
+        });
+    rx
 }
 
 /// Non-blocking Argon2id vault unlock.
@@ -1369,16 +1529,32 @@ pub fn send_desktop_notification(title: &str, body: &str) {
 
 #[must_use]
 pub fn run_host_checks() -> Vec<HostCheck> {
-    vec![
-        check_uhid(),
-        check_udev_rule(),
-        check_systemd_fido(),
-        check_binary("libfido2 (fido2-token)", "fido2-token"),
-        check_browsers(),
-        check_wayland(),
-    ]
+    #[cfg(target_os = "linux")]
+    {
+        vec![
+            check_uhid(),
+            check_udev_rule(),
+            check_systemd_fido(),
+            check_binary("libfido2 (fido2-token)", "fido2-token"),
+            check_browsers(),
+            check_wayland(),
+        ]
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        vec![HostCheck {
+            name: "Platform",
+            ok: true,
+            warning: true,
+            detail: format!(
+                "{} — Taşınabilir USB kasa yönetimi aktif (sanal FIDO2 UHID şu an Linux'ta desteklenir)",
+                env::consts::OS
+            ),
+        }]
+    }
 }
 
+#[cfg(target_os = "linux")]
 fn check_uhid() -> HostCheck {
     let path = Path::new("/dev/uhid");
     let Ok(meta) = fs::metadata(path) else {
@@ -1414,6 +1590,7 @@ fn check_uhid() -> HostCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_udev_rule() -> HostCheck {
     let p = Path::new("/etc/udev/rules.d/70-pass2key-uhid.rules");
     if p.exists() {
@@ -1433,6 +1610,7 @@ fn check_udev_rule() -> HostCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_systemd_fido() -> HostCheck {
     let ok = Path::new("/usr/lib/udev/rules.d/60-fido-id.rules").exists()
         && Path::new("/usr/lib/udev/rules.d/70-uaccess.rules").exists();
@@ -1448,6 +1626,7 @@ fn check_systemd_fido() -> HostCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_binary(name: &'static str, bin: &str) -> HostCheck {
     let found = find_in_path(bin);
     HostCheck {
@@ -1462,6 +1641,7 @@ fn check_binary(name: &'static str, bin: &str) -> HostCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_browsers() -> HostCheck {
     let mut found = Vec::new();
     for (bin, label) in [
@@ -1485,6 +1665,7 @@ fn check_browsers() -> HostCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_wayland() -> HostCheck {
     let wl = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "<yok>".to_owned());
     let de = env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "<bilinmiyor>".to_owned());
@@ -1496,6 +1677,7 @@ fn check_wayland() -> HostCheck {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn find_in_path(bin: &str) -> bool {
     let Some(path) = env::var_os("PATH") else {
         return false;
@@ -1509,6 +1691,61 @@ const UDEV_RULE_CONTENT: &str =
 pub const UDEV_SETUP_CMD: &str = "sudo groupadd -f --system pass2key && printf 'KERNEL==\"uhid\", SUBSYSTEM==\"misc\", GROUP=\"pass2key\", MODE=\"0660\", TAG+=\"uaccess\"\\n' | sudo tee /etc/udev/rules.d/70-pass2key-uhid.rules >/dev/null && sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uhid";
 
 pub const OPENSSH_KEYGEN_CMD: &str = "ssh-keygen -t ed25519-sk -O resident -f ~/.ssh/id_ed25519_sk";
+
+pub const PAM_SETUP_CMD: &str =
+    "mkdir -p ~/.config/Yubico && pamu2fcfg -u \"$USER\" > ~/.config/Yubico/u2f_keys";
+
+/// Explicit on-demand GitHub Releases version check (zero telemetry — runs only when clicked).
+pub fn spawn_check_latest_release(
+    repaint_ctx: egui::Context,
+) -> mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("pass2key-update-check".to_owned())
+        .spawn(move || {
+            let url = "https://api.github.com/repos/logpr/pass2key/releases/latest";
+            let out = Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "6",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "-H",
+                    "User-Agent: pass2key",
+                    url,
+                ])
+                .stdin(Stdio::null())
+                .output();
+            let res = match out {
+                Ok(o) if o.status.success() => {
+                    match serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+                        Ok(val) => match val.get("tag_name").and_then(serde_json::Value::as_str) {
+                            Some(tag) => {
+                                let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+                                if tag == current {
+                                    Ok(format!("Güncelsiniz ({current})"))
+                                } else {
+                                    Ok(format!("Yeni sürüm mevcut: {tag} (mevcut: {current})"))
+                                }
+                            }
+                            None => Err("GitHub yanıtında sürüm etiketi bulunamadı.".to_owned()),
+                        },
+                        Err(e) => Err(format!("Yanıt çözümlenemedi: {e}")),
+                    }
+                }
+                Ok(o) => Err(format!(
+                    "Sürüm kontrolü başarısız ({}): {}",
+                    o.status,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                )),
+                Err(e) => Err(format!("curl çalıştırılamadı: {e}")),
+            };
+            let _ = tx.send(res);
+            repaint_ctx.request_repaint();
+        });
+    rx
+}
 
 pub fn spawn_pkexec_uhid_setup(repaint_ctx: egui::Context) -> mpsc::Receiver<Result<(), String>> {
     let (tx, rx) = mpsc::channel();

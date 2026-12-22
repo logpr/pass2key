@@ -199,9 +199,88 @@ pub fn list_usb_storage_devices() -> Result<Vec<UsbStorageDevice>, UsbError> {
     Ok(devices)
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Enumerate mounted external volumes under `/Volumes` on macOS.
+#[cfg(target_os = "macos")]
+pub fn list_usb_storage_devices() -> Result<Vec<UsbStorageDevice>, UsbError> {
+    let mut devices = Vec::new();
+    let Ok(entries) = fs::read_dir("/Volumes") else {
+        return Ok(devices);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        // Skip the root system volume symlink (`/Volumes/Macintosh HD` -> `/`).
+        if fs::canonicalize(&path).is_ok_and(|c| c == Path::new("/")) {
+            continue;
+        }
+        let label = entry.file_name().to_str().map(ToOwned::to_owned);
+        let writable = is_mount_writable(&path);
+        let vault_present = has_vault(&path);
+        devices.push(UsbStorageDevice {
+            device_node: path.clone(),
+            mount_point: Some(path),
+            filesystem: Some("volume".to_owned()),
+            label,
+            vendor: None,
+            model: Some("External Volume".to_owned()),
+            writable,
+            has_vault: vault_present,
+        });
+    }
+    devices.sort_by(|a, b| a.device_node.cmp(&b.device_node));
+    Ok(devices)
+}
+
+/// Enumerate mounted non-system drives (`D:\`..=`Z:\`) on Windows.
+#[cfg(target_os = "windows")]
+pub fn list_usb_storage_devices() -> Result<Vec<UsbStorageDevice>, UsbError> {
+    let mut devices = Vec::new();
+    for letter in b'D'..=b'Z' {
+        let root_str = format!("{}:\\", char::from(letter));
+        let path = PathBuf::from(&root_str);
+        if !path.is_dir() {
+            continue;
+        }
+        let writable = is_mount_writable(&path);
+        let vault_present = has_vault(&path);
+        devices.push(UsbStorageDevice {
+            device_node: path.clone(),
+            mount_point: Some(path),
+            filesystem: Some("drive".to_owned()),
+            label: Some(format!("Drive {}:", char::from(letter))),
+            vendor: None,
+            model: Some("Mounted Drive".to_owned()),
+            writable,
+            has_vault: vault_present,
+        });
+    }
+    Ok(devices)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn list_usb_storage_devices() -> Result<Vec<UsbStorageDevice>, UsbError> {
     Err(UsbError::UnsupportedPlatform)
+}
+
+/// Fallback polling watcher for non-Linux platforms (macOS / Windows).
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub struct UsbWatcher;
+
+#[cfg(not(target_os = "linux"))]
+impl UsbWatcher {
+    /// Returns `UnsupportedPlatform`; callers fall back to periodic scanning.
+    pub const fn new() -> Result<Self, UsbError> {
+        Err(UsbError::UnsupportedPlatform)
+    }
+
+    /// Always returns an empty event list on non-Linux hosts.
+    #[must_use]
+    pub const fn poll_events(&self) -> Vec<UsbHotplugEvent> {
+        Vec::new()
+    }
 }
 
 /// Non-blocking Linux `udev` watcher for USB block device hotplug events.
