@@ -23,6 +23,8 @@ package() {
   install -Dm755 bin/pass2key-daemon "$pkgdir/usr/bin/pass2key-daemon"
   install -Dm644 packaging/udev/70-pass2key-uhid.rules \
     "$pkgdir/usr/lib/udev/rules.d/70-pass2key-uhid.rules"
+  install -Dm644 packaging/modules-load/pass2key.conf \
+    "$pkgdir/usr/lib/modules-load.d/pass2key.conf"
   install -Dm644 packaging/systemd/pass2key.service \
     "$pkgdir/usr/lib/systemd/user/pass2key.service"
   install -Dm755 packaging/waybar/pass2key-waybar.sh \

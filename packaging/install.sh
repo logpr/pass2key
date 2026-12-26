@@ -99,13 +99,15 @@ if [ "$OS" = "Linux" ]; then
     $SUDO install -Dm644 "${STAGE}/packaging/icons/pass2key.svg" /usr/local/share/icons/hicolor/scalable/apps/pass2key.svg
 
     printf '==> Configuring narrowly scoped /dev/uhid udev rule (0660 + uaccess)...\n'
-    $SUDO modprobe uhid 2>/dev/null || true
     $SUDO groupadd -f --system pass2key 2>/dev/null || true
     if [ -n "${USER:-}" ] && [ "$USER" != "root" ]; then
         $SUDO usermod -aG pass2key "$USER" 2>/dev/null || true
     fi
     $SUDO install -Dm644 "${STAGE}/packaging/udev/70-pass2key-uhid.rules" /etc/udev/rules.d/70-pass2key-uhid.rules
     $SUDO udevadm control --reload-rules 2>/dev/null || true
+    # uhid must be loaded at boot, otherwise the rule never applies.
+    printf 'uhid\n' | $SUDO tee /etc/modules-load.d/pass2key.conf >/dev/null
+    $SUDO modprobe uhid 2>/dev/null || true
     $SUDO udevadm trigger /dev/uhid 2>/dev/null || true
 
     if command -v systemctl >/dev/null 2>&1 && [ -n "${HOME:-}" ]; then

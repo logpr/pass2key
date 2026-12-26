@@ -15,10 +15,9 @@
 use std::sync::mpsc;
 
 #[cfg(not(target_os = "linux"))]
-use eframe::egui;
-
-#[cfg(not(target_os = "linux"))]
 use crate::backend::UiIpcCommand;
+#[cfg(not(target_os = "linux"))]
+use crate::window::Waker;
 
 #[cfg(target_os = "linux")]
 mod linux_desktop {
@@ -26,14 +25,14 @@ mod linux_desktop {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
 
-    use eframe::egui;
+    use crate::window::Waker;
     use tracing::debug;
     use zbus::blocking::fdo::DBusProxy;
     use zbus::blocking::{Connection, MessageIterator, Proxy};
     use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
     use zbus::{MatchRule, interface};
 
-    use crate::backend::{UiIpcCommand, restore_hyprland_window_blocking};
+    use crate::backend::UiIpcCommand;
 
     /// Handle for updating the live `StatusNotifierItem` tooltip and lock state from the UI.
     #[derive(Clone, Default)]
@@ -60,7 +59,7 @@ mod linux_desktop {
 
     struct Pass2KeyTrayItem {
         cmd_tx: mpsc::Sender<UiIpcCommand>,
-        repaint_ctx: egui::Context,
+        repaint_ctx: Waker,
         tooltip: Arc<Mutex<String>>,
         pixmap: Vec<SniPixmap>,
     }
@@ -131,7 +130,6 @@ mod linux_desktop {
 
         fn activate(&self, x: i32, y: i32) {
             let _ = (x, y);
-            restore_hyprland_window_blocking();
             let _ = self.cmd_tx.send(UiIpcCommand::Show);
             self.repaint_ctx.request_repaint();
         }
@@ -144,7 +142,6 @@ mod linux_desktop {
 
         fn context_menu(&self, x: i32, y: i32) {
             let _ = (x, y);
-            restore_hyprland_window_blocking();
             let _ = self.cmd_tx.send(UiIpcCommand::Show);
             self.repaint_ctx.request_repaint();
         }
@@ -156,7 +153,7 @@ mod linux_desktop {
 
     struct Pass2KeyDbusMenu {
         cmd_tx: mpsc::Sender<UiIpcCommand>,
-        repaint_ctx: egui::Context,
+        repaint_ctx: Waker,
         unlocked: Arc<AtomicBool>,
     }
 
@@ -294,7 +291,6 @@ mod linux_desktop {
             }
             match id {
                 1 => {
-                    restore_hyprland_window_blocking();
                     let _ = self.cmd_tx.send(UiIpcCommand::Show);
                     self.repaint_ctx.request_repaint();
                 }
@@ -317,10 +313,7 @@ mod linux_desktop {
     }
 
     #[must_use]
-    pub fn spawn_sni_tray(
-        cmd_tx: mpsc::Sender<UiIpcCommand>,
-        repaint_ctx: egui::Context,
-    ) -> TrayHandle {
+    pub fn spawn_sni_tray(cmd_tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: Waker) -> TrayHandle {
         let tooltip = Arc::new(Mutex::new("Kasa kilitli • Sol tık: Aç".to_owned()));
         let unlocked = Arc::new(AtomicBool::new(false));
         let handle = TrayHandle {
@@ -336,7 +329,7 @@ mod linux_desktop {
                 };
                 let item = Pass2KeyTrayItem {
                     cmd_tx: cmd_tx.clone(),
-                    repaint_ctx: repaint_ctx.clone(),
+                    repaint_ctx,
                     tooltip,
                     pixmap: vec![build_tray_icon_argb32()],
                 };
@@ -376,11 +369,11 @@ mod linux_desktop {
     }
 
     #[must_use]
-    pub fn spawn_logind_lock_watcher(repaint_ctx: egui::Context) -> mpsc::Receiver<String> {
+    pub fn spawn_logind_lock_watcher(repaint_ctx: Waker) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel();
 
         let tx_sys = tx.clone();
-        let ctx_sys = repaint_ctx.clone();
+        let ctx_sys = repaint_ctx;
         let _ = std::thread::Builder::new()
             .name("pass2key-logind-guard".to_owned())
             .spawn(move || {
@@ -517,16 +510,13 @@ impl TrayHandle {
 
 #[cfg(not(target_os = "linux"))]
 #[must_use]
-pub fn spawn_sni_tray(
-    _cmd_tx: mpsc::Sender<UiIpcCommand>,
-    _repaint_ctx: egui::Context,
-) -> TrayHandle {
+pub fn spawn_sni_tray(_cmd_tx: mpsc::Sender<UiIpcCommand>, _repaint_ctx: Waker) -> TrayHandle {
     TrayHandle
 }
 
 #[cfg(not(target_os = "linux"))]
 #[must_use]
-pub fn spawn_logind_lock_watcher(_repaint_ctx: egui::Context) -> mpsc::Receiver<String> {
+pub fn spawn_logind_lock_watcher(_repaint_ctx: Waker) -> mpsc::Receiver<String> {
     let (_tx, rx) = mpsc::channel();
     rx
 }

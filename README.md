@@ -92,6 +92,8 @@ sudo groupadd -f --system pass2key
 sudo usermod -aG pass2key "$USER"
 sudo install -Dm644 packaging/udev/70-pass2key-uhid.rules /etc/udev/rules.d/70-pass2key-uhid.rules
 sudo udevadm control --reload-rules
+sudo install -Dm644 packaging/modules-load/pass2key.conf /etc/modules-load.d/pass2key.conf
+sudo modprobe uhid
 sudo udevadm trigger /dev/uhid
 ```
 
@@ -108,7 +110,8 @@ pass2key-ui
 ```
 
 - Plug in a USB drive and select it (or pick any directory). If the drive has no vault, you see a vault creation form; if a vault exists, you see the unlock form.
-- Closing the window hides `pass2key-ui` to the background so the virtual FIDO2 key stays active while unlocked and ready to reopen immediately. Launching `pass2key-ui` again brings the existing window forward. To exit completely, use **Ayarlar → Uygulamadan Çık**.
+- Closing the window (your compositor's close shortcut, `Ctrl+W`, or **Arka plana al**) destroys the window while the process keeps running: an unlocked vault stays usable, the tray icon remains, and an approval request reopens the window. Launch `pass2key-ui` again to get it back; `pass2key-ui --background` starts without a window. To exit, use `Ctrl+Q`, the tray menu, or **Ayarlar → Uygulamadan Çık**.
+- Dark (`#010101`) and light (`#ffffff`) themes, switchable from the sidebar.
 - WebAuthn prompts appear both in the window and as interactive desktop notifications (`Onayla` / `Reddet`). Resolving a request in the app immediately dismisses the desktop notification.
 - Account emails in the **Passkeys** tab are masked by default (`w******`) to prevent shoulder surfing, with a header toggle to reveal them when needed. Each entry can be edited inline to update its account label or attach an encrypted note.
 - A native `StatusNotifierItem` (SNI) + `com.canonical.dbusmenu` system tray icon works across Waybar, KDE Plasma, GNOME AppIndicator, and Swaybar (left-click opens, middle-click locks, right-click opens the full menu).
@@ -176,8 +179,11 @@ USB_ROOT/
 └── .pass2key/
     ├── vault.p2k      # 76-byte authenticated header (AAD) + XChaCha20-Poly1305 ciphertext
     ├── vault.p2k.bak  # Automatic rollback copy from the previous committed write
+    ├── history/       # Encrypted copies taken before anything is deleted or replaced (never pruned)
     └── config.toml    # Non-secret metadata (label, auto_lock_secs, format version)
 ```
+
+Deleting or replacing a passkey, a CTAP reset, a restore over an existing vault and a damaged-file recovery each copy the previous ciphertext to `history/` first. Copies made before a password change still open with the old password; remove them yourself if that password leaked. A session also refuses to write if `vault.p2k` changed on disk since it last read it (another process, or another drive at the same path).
 
 Credentials are portable across USB drives and computers because nothing in the vault binds to a USB serial number, filesystem UUID, or machine ID. Copying `.pass2key/vault.p2k` (or using `pass2key backup` / `restore`) moves your passkeys to another drive without exposing plaintext private keys.
 
