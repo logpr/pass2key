@@ -65,8 +65,9 @@ fn ensure_private_runtime_dir(dir: &Path) -> Result<()> {
 }
 
 fn is_ui_running() -> bool {
+    // Ignore zombies left by other parents.
     Command::new("pgrep")
-        .args(["-x", "pass2key-ui"])
+        .args(["-x", "-r", "R,S,D,T", "pass2key-ui"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -105,7 +106,15 @@ fn launch_ui_if_not_running(dir: &Path) {
         .stderr(Stdio::null())
         .spawn()
     {
-        Ok(_) => info!(binary = %bin.display(), "auto-launched pass2key-ui for inserted USB vault"),
+        Ok(mut child) => {
+            info!(binary = %bin.display(), "auto-launched pass2key-ui for inserted USB vault");
+            // Reap it when it exits: a zombie still looks "running" to pgrep.
+            let _ = std::thread::Builder::new()
+                .name("pass2key-reap-ui".to_owned())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
         Err(err) => {
             warn!(binary = %bin.display(), error = %err, "failed to auto-launch pass2key-ui");
         }

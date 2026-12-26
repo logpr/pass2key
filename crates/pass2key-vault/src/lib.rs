@@ -21,7 +21,7 @@ pub use pass2key_crypto::KdfParams as VaultKdfParams;
 use pass2key_crypto::{
     CryptoError, KEY_LEN, KdfParams, NONCE_LEN, P256_SCALAR_LEN, SALT_LEN,
     decrypt_xchacha20_poly1305, derive_key_argon2id, encrypt_xchacha20_poly1305,
-    generate_recovery_phrase, hash_pin_left16, normalize_recovery_phrase, random_bytes,
+    generate_recovery_phrase, hash_pin_left16, normalize_recovery_phrase, random_bytes, sha256,
 };
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -37,6 +37,10 @@ pub const VAULT_FILENAME: &str = "vault.p2k";
 
 /// Automatic rollback backup file name inside `.pass2key/`.
 pub const VAULT_BACKUP_FILENAME: &str = "vault.p2k.bak";
+
+/// Directory inside `.pass2key/` holding encrypted copies taken before any
+/// operation that would remove or replace stored credentials. Never pruned.
+pub const HISTORY_DIRNAME: &str = "history";
 
 /// Non-secret configuration file name inside `.pass2key/`.
 pub const CONFIG_FILENAME: &str = "config.toml";
@@ -109,6 +113,12 @@ pub enum VaultError {
     /// Master password did not meet minimum requirements.
     #[error("master password must not be empty")]
     EmptyPassword,
+    /// `vault.p2k` no longer matches what this session last read or wrote.
+    #[error(
+        "vault.p2k changed or disappeared on disk since it was unlocked; \
+         nothing was overwritten — lock the vault and unlock it again"
+    )]
+    ChangedOnDisk,
 }
 
 /// Non-secret metadata stored in `.pass2key/config.toml`.
@@ -496,6 +506,19 @@ pub struct UnlockedVault {
     master_key: Zeroizing<[u8; KEY_LEN]>,
     recovery_slot: Option<RecoverySlot>,
     payload: VaultPayload,
+    /// SHA-256 of the `vault.p2k` this session last read or wrote (`None`: absent).
+    disk_stamp: Option<[u8; 32]>,
+}
+
+/// Everything a mutation may touch, kept so a failed write can be undone.
+struct Rollback {
+    format_version: u16,
+    salt: [u8; SALT_LEN],
+    kek: Zeroizing<[u8; KEY_LEN]>,
+    master_key: Zeroizing<[u8; KEY_LEN]>,
+    recovery_slot: Option<RecoverySlot>,
+    config: VaultConfig,
+    payload: VaultPayload,
 }
 
 impl std::fmt::Debug for UnlockedVault {
@@ -518,13 +541,7 @@ pub fn create_encrypted_backup(usb_root: &Path, dest_file: &Path) -> Result<u64,
     {
         fs::create_dir_all(parent)?;
     }
-    let mut out = open_private_write(dest_file)?;
-    out.write_all(&raw)?;
-    out.sync_all()?;
-    drop(out);
-    if let Some(parent) = dest_file.parent() {
-        flush_usb_file(dest_file, parent);
-    }
+    write_atomic(dest_file, &raw)?;
     Ok(raw.len() as u64)
 }
 
@@ -558,6 +575,14 @@ pub fn restore_encrypted_backup(
     }
 
     let opened = decrypt_vault_bytes(&raw, password, None)?;
+    // Whatever already lives on the target is kept under history/ first.
+    archive_file(target_root, &vault_file_path(target_root), "before-restore")?;
+    archive_file(
+        target_root,
+        &vault_backup_path(target_root),
+        "before-restore-bak",
+    )?;
+    let disk_stamp = file_stamp(&vault_file_path(target_root))?;
     let config = VaultConfig {
         vault_version: opened.header.version,
         label: label
@@ -576,9 +601,10 @@ pub fn restore_encrypted_backup(
         master_key: opened.master_key,
         recovery_slot: opened.recovery_slot,
         payload: opened.payload,
+        disk_stamp,
     };
-    restored.save_config()?;
     restored.save()?;
+    restored.save_config()?;
     Ok(restored)
 }
 
@@ -728,7 +754,9 @@ impl UnlockedVault {
             return Err(VaultError::EmptyPassword);
         }
         let vpath = vault_file_path(usb_root);
-        if vpath.exists() {
+        // A lone vault.p2k.bak is still a vault: initializing over it would
+        // eventually overwrite the only copy of those passkeys.
+        if vpath.exists() || vault_backup_path(usb_root).exists() {
             return Err(VaultError::AlreadyExists(vpath));
         }
 
@@ -761,9 +789,10 @@ impl UnlockedVault {
             kek,
             recovery_slot: None,
             payload,
+            disk_stamp: None,
         };
-        vault.save_config()?;
         vault.save()?;
+        vault.save_config()?;
         info!(path = %vpath.display(), "initialized new encrypted pass2key vault");
         Ok(vault)
     }
@@ -780,6 +809,7 @@ impl UnlockedVault {
         let vpath = vault_file_path(usb_root);
         let bpath = vault_backup_path(usb_root);
 
+        let disk_stamp = file_stamp(&vpath)?;
         let mut cached_kdf: Option<([u8; SALT_LEN], KdfParams, Zeroizing<[u8; KEY_LEN]>)> = None;
         let (opened, recovered) = match decrypt_vault_file(&vpath, password, None) {
             Ok(o) => (o, false),
@@ -830,9 +860,14 @@ impl UnlockedVault {
             master_key: opened.master_key,
             recovery_slot: opened.recovery_slot,
             payload: opened.payload,
+            disk_stamp,
         };
         if recovered {
-            let _ = vault.save();
+            // Keep the damaged file for forensics and never let it replace the
+            // good rollback copy. Healing is best-effort (read-only media).
+            if archive_file(usb_root, &vpath, "damaged").is_ok() {
+                let _ = vault.save_without_rollback_snapshot();
+            }
         }
         Ok(vault)
     }
@@ -850,8 +885,17 @@ impl UnlockedVault {
         }
         let normalized = normalize_recovery_phrase(recovery_phrase)?;
         let vpath = vault_file_path(usb_root);
-        let raw = fs::read(&vpath).map_err(|_| VaultError::NotFound(vpath.clone()))?;
-        let opened = decrypt_vault_bytes_with_recovery(&raw, normalized.as_bytes())?;
+        let disk_stamp = file_stamp(&vpath)?;
+        let from_primary = fs::read(&vpath)
+            .map_err(|_| VaultError::NotFound(vpath.clone()))
+            .and_then(|raw| decrypt_vault_bytes_with_recovery(&raw, normalized.as_bytes()));
+        let opened = match from_primary {
+            Ok(opened) => opened,
+            Err(primary_err) => fs::read(vault_backup_path(usb_root))
+                .ok()
+                .and_then(|raw| decrypt_vault_bytes_with_recovery(&raw, normalized.as_bytes()).ok())
+                .ok_or(primary_err)?,
+        };
 
         let new_salt = random_bytes::<SALT_LEN>();
         let new_kek = derive_key_argon2id(new_password, &new_salt, opened.header.kdf_params)?;
@@ -868,10 +912,12 @@ impl UnlockedVault {
             master_key: opened.master_key,
             recovery_slot: opened.recovery_slot,
             payload: opened.payload,
+            disk_stamp,
         };
-        vault.save_config()?;
+        archive_file(usb_root, &vpath, "before-recovery")?;
         vault.save_without_rollback_snapshot()?;
-        let _ = fs::remove_file(vault_backup_path(usb_root));
+        vault.mirror_backup();
+        vault.save_config()?;
         Ok(vault)
     }
 
@@ -888,31 +934,32 @@ impl UnlockedVault {
     /// returns the 24 words once for the user to record offline.
     pub fn enable_recovery_key(&mut self) -> Result<Zeroizing<String>, VaultError> {
         let phrase = generate_recovery_phrase();
-        if self.format_version == VAULT_FORMAT_VERSION {
-            self.master_key = Zeroizing::new(random_bytes::<KEY_LEN>());
-            self.format_version = VAULT_FORMAT_VERSION_V2;
-            self.config.vault_version = VAULT_FORMAT_VERSION_V2;
-        }
         let rec_salt = random_bytes::<SALT_LEN>();
         let rec_kek = derive_key_argon2id(phrase.as_bytes(), &rec_salt, self.kdf_params)?;
-        let wrap_nonce = random_bytes::<NONCE_LEN>();
-        let wrapped = encrypt_xchacha20_poly1305(
-            &rec_kek,
-            &wrap_nonce,
-            AAD_V2_REC_SLOT,
-            self.master_key.as_slice(),
-        )?;
-        let mut wrapped_mk = [0u8; WRAPPED_KEY_LEN];
-        wrapped_mk.copy_from_slice(&wrapped);
-
-        self.recovery_slot = Some(RecoverySlot {
-            salt: rec_salt,
-            wrap_nonce,
-            wrapped_mk,
-        });
+        self.transact(false, |v| {
+            if v.format_version == VAULT_FORMAT_VERSION {
+                v.master_key = Zeroizing::new(random_bytes::<KEY_LEN>());
+                v.format_version = VAULT_FORMAT_VERSION_V2;
+                v.config.vault_version = VAULT_FORMAT_VERSION_V2;
+            }
+            let wrap_nonce = random_bytes::<NONCE_LEN>();
+            let wrapped = encrypt_xchacha20_poly1305(
+                &rec_kek,
+                &wrap_nonce,
+                AAD_V2_REC_SLOT,
+                v.master_key.as_slice(),
+            )?;
+            let mut wrapped_mk = [0u8; WRAPPED_KEY_LEN];
+            wrapped_mk.copy_from_slice(&wrapped);
+            v.recovery_slot = Some(RecoverySlot {
+                salt: rec_salt,
+                wrap_nonce,
+                wrapped_mk,
+            });
+            Ok(())
+        })?;
+        self.mirror_backup();
         self.save_config()?;
-        self.save_without_rollback_snapshot()?;
-        let _ = fs::remove_file(vault_backup_path(&self.usb_root));
         Ok(phrase)
     }
 
@@ -923,10 +970,12 @@ impl UnlockedVault {
         if self.recovery_slot.is_none() {
             return Ok(());
         }
-        self.recovery_slot = None;
-        self.master_key = Zeroizing::new(random_bytes::<KEY_LEN>());
-        self.save_without_rollback_snapshot()?;
-        let _ = fs::remove_file(vault_backup_path(&self.usb_root));
+        self.transact(false, |v| {
+            v.recovery_slot = None;
+            v.master_key = Zeroizing::new(random_bytes::<KEY_LEN>());
+            Ok(())
+        })?;
+        self.mirror_backup();
         Ok(())
     }
 
@@ -980,12 +1029,14 @@ impl UnlockedVault {
             )));
         }
         let hash = hash_pin_left16(pin_utf8);
-        self.payload.pin_state = Some(PinState {
-            pin_hash: *hash,
-            retries: MAX_PIN_RETRIES,
-            min_pin_length: 4,
-        });
-        self.save()
+        self.transact(true, |v| {
+            v.payload.pin_state = Some(PinState {
+                pin_hash: *hash,
+                retries: MAX_PIN_RETRIES,
+                min_pin_length: 4,
+            });
+            Ok(())
+        })
     }
 
     /// Verify a candidate 16-byte PIN hash (`LEFT(SHA-256(pin), 16)`) in constant
@@ -1052,15 +1103,17 @@ impl UnlockedVault {
 
         let new_salt = random_bytes::<SALT_LEN>();
         let new_kek = derive_key_argon2id(new_password, &new_salt, self.kdf_params)?;
-        self.salt = new_salt;
-        if self.format_version == VAULT_FORMAT_VERSION {
-            self.master_key = Zeroizing::new(*new_kek);
-        }
-        self.kek = new_kek;
-        // Purge rollback backup from the old password epoch so old-password
-        // ciphertext never remains on the USB drive.
-        self.save_without_rollback_snapshot()?;
-        let _ = fs::remove_file(vault_backup_path(&self.usb_root));
+        self.transact(false, |v| {
+            v.salt = new_salt;
+            if v.format_version == VAULT_FORMAT_VERSION {
+                v.master_key = Zeroizing::new(*new_kek);
+            }
+            v.kek = new_kek;
+            Ok(())
+        })?;
+        // Replace (rather than delete) the rollback copy so old-password
+        // ciphertext does not linger there and a second copy always exists.
+        self.mirror_backup();
         Ok(())
     }
 
@@ -1079,13 +1132,14 @@ impl UnlockedVault {
     ///
     /// Returns `true` if a matching credential was removed.
     pub fn remove_credential_by_id(&mut self, cred_id: &[u8]) -> Result<bool, VaultError> {
-        let before = self.payload.credentials.len();
-        self.payload.credentials.retain(|c| c.id != cred_id);
-        if self.payload.credentials.len() == before {
+        if !self.payload.credentials.iter().any(|c| c.id == cred_id) {
             return Ok(false);
         }
-        self.save()?;
-        Ok(true)
+        self.archive_before("before-delete")?;
+        self.transact(true, |v| {
+            v.payload.credentials.retain(|c| c.id != cred_id);
+            Ok(true)
+        })
     }
 
     /// Update user metadata (`user_name`, `user_display_name`) on an existing
@@ -1097,22 +1151,24 @@ impl UnlockedVault {
         user_name: Option<String>,
         user_display_name: Option<String>,
     ) -> Result<bool, VaultError> {
-        let Some(cred) = self
+        let Some(index) = self
             .payload
             .credentials
-            .iter_mut()
-            .find(|c| c.id == cred_id && c.user_id == user_id)
+            .iter()
+            .position(|c| c.id == cred_id && c.user_id == user_id)
         else {
             return Ok(false);
         };
-        if user_name.is_some() {
-            cred.user_name = user_name;
-        }
-        if user_display_name.is_some() {
-            cred.user_display_name = user_display_name;
-        }
-        self.save()?;
-        Ok(true)
+        self.transact(true, |v| {
+            let cred = &mut v.payload.credentials[index];
+            if user_name.is_some() {
+                cred.user_name = user_name;
+            }
+            if user_display_name.is_some() {
+                cred.user_display_name = user_display_name;
+            }
+            Ok(true)
+        })
     }
 
     /// Update user-visible metadata (`user_name` and/or `note`) on an existing
@@ -1143,17 +1199,19 @@ impl UnlockedVault {
                 "ambiguous credential ID prefix '{needle}'"
             )));
         }
-        let cred = &mut self.payload.credentials[matching_indices[0]];
-        cred.user_name = user_name.and_then(|s| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        });
-        cred.note = note.and_then(|s| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        });
-        self.save()?;
-        Ok(true)
+        let index = matching_indices[0];
+        self.transact(true, |v| {
+            let cred = &mut v.payload.credentials[index];
+            cred.user_name = user_name.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            cred.note = note.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            Ok(true)
+        })
     }
 
     /// Synchronize credentials and PIN configuration bidirectionally between
@@ -1170,7 +1228,11 @@ impl UnlockedVault {
         if target_password.is_empty() {
             return Err(VaultError::EmptyPassword);
         }
-        if target_root == self.usb_root {
+        let same_dir = matches!(
+            (fs::canonicalize(target_root), fs::canonicalize(&self.usb_root)),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if target_root == self.usb_root || same_dir {
             return Err(VaultError::Encoding(
                 "source and target vault paths must be different".to_owned(),
             ));
@@ -1236,17 +1298,14 @@ impl UnlockedVault {
     /// Factory-reset the vault per CTAP 2.1 `authenticatorReset`: wipes all
     /// stored credentials and clears the CTAP2 PIN, then persists atomically.
     pub fn reset_vault(&mut self) -> Result<(), VaultError> {
-        for cred in &mut self.payload.credentials {
-            cred.zeroize();
-        }
-        self.payload.credentials.clear();
-        if let Some(ref mut pin) = self.payload.pin_state {
-            pin.zeroize();
-        }
-        self.payload.pin_state = None;
-        // Purge rollback backup on factory reset so wiped credentials are not retained.
-        self.save_without_rollback_snapshot()?;
-        let _ = fs::remove_file(vault_backup_path(&self.usb_root));
+        // The wiped credentials stay recoverable (still encrypted) in history/.
+        self.archive_before("before-reset")?;
+        self.transact(false, |v| {
+            v.payload.credentials.clear();
+            v.payload.pin_state = None;
+            Ok(())
+        })?;
+        self.mirror_backup();
         Ok(())
     }
 
@@ -1307,15 +1366,25 @@ impl UnlockedVault {
     /// Per WebAuthn/CTAP2 spec, creating a discoverable credential for the same
     /// `(rp_id_hash, user_id)` replaces the previous discoverable credential.
     pub fn add_credential(&mut self, credential: StoredCredential) -> Result<(), VaultError> {
-        if credential.discoverable {
-            self.payload.credentials.retain(|existing| {
-                !(existing.discoverable
+        let replaces = |existing: &StoredCredential| {
+            credential.discoverable
+                && existing.discoverable
+                && existing.rp_id_hash == credential.rp_id_hash
+                && existing.user_id == credential.user_id
+        };
+        if self.payload.credentials.iter().any(replaces) {
+            self.archive_before("before-replace")?;
+        }
+        self.transact(true, move |v| {
+            v.payload.credentials.retain(|existing| {
+                !(credential.discoverable
+                    && existing.discoverable
                     && existing.rp_id_hash == credential.rp_id_hash
                     && existing.user_id == credential.user_id)
             });
-        }
-        self.payload.credentials.push(credential);
-        self.save()
+            v.payload.credentials.push(credential);
+            Ok(())
+        })
     }
 
     /// Remove a credential matching `id_hex_prefix` (or full hex ID) and persist.
@@ -1349,10 +1418,11 @@ impl UnlockedVault {
             )));
         }
 
-        let removed = self.payload.credentials.remove(matching_indices[0]);
-        let summary = removed.to_summary();
-        self.save()?;
-        Ok(Some(summary))
+        let index = matching_indices[0];
+        self.archive_before("before-delete")?;
+        self.transact(true, |v| {
+            Ok(Some(v.payload.credentials.remove(index).to_summary()))
+        })
     }
 
     /// Read a credential's current `sign_count` without mutating or writing the vault.
@@ -1369,18 +1439,18 @@ impl UnlockedVault {
     /// and persist the vault atomically. Returns the new `sign_count`.
     pub fn increment_sign_count(&mut self, cred_id: &[u8]) -> Result<u32, VaultError> {
         let now = now_unix();
-        let cred = self
+        let index = self
             .payload
             .credentials
-            .iter_mut()
-            .find(|c| c.id == cred_id)
+            .iter()
+            .position(|c| c.id == cred_id)
             .ok_or_else(|| VaultError::NotFound(vault_file_path(&self.usb_root)))?;
-
-        cred.sign_count = cred.sign_count.saturating_add(1);
-        cred.last_used_at_unix = Some(now);
-        let new_count = cred.sign_count;
-        self.save()?;
-        Ok(new_count)
+        self.transact(true, |v| {
+            let cred = &mut v.payload.credentials[index];
+            cred.sign_count = cred.sign_count.saturating_add(1);
+            cred.last_used_at_unix = Some(now);
+            Ok(cred.sign_count)
+        })
     }
 
     /// Re-encrypt the vault with a fresh 192-bit random nonce and persist
@@ -1393,7 +1463,65 @@ impl UnlockedVault {
         self.save_internal(false)
     }
 
+    /// Apply `change`, persist it, and restore the previous in-memory state if
+    /// anything fails, so a reported failure never gets written later.
+    fn transact<T>(
+        &mut self,
+        snapshot_rollback: bool,
+        change: impl FnOnce(&mut Self) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        let before = Rollback {
+            format_version: self.format_version,
+            salt: self.salt,
+            kek: self.kek.clone(),
+            master_key: self.master_key.clone(),
+            recovery_slot: self.recovery_slot.clone(),
+            config: self.config.clone(),
+            payload: self.payload.clone(),
+        };
+        let result = change(self).and_then(|value| {
+            self.save_internal(snapshot_rollback)?;
+            Ok(value)
+        });
+        if result.is_err() {
+            self.format_version = before.format_version;
+            self.salt = before.salt;
+            self.kek = before.kek;
+            self.master_key = before.master_key;
+            self.recovery_slot = before.recovery_slot;
+            self.config = before.config;
+            self.payload = before.payload;
+        }
+        result
+    }
+
+    /// Fail unless `vault.p2k` is still the file this session knows about.
+    fn ensure_unchanged_on_disk(&self) -> Result<(), VaultError> {
+        if file_stamp(&vault_file_path(&self.usb_root))? == self.disk_stamp {
+            Ok(())
+        } else {
+            Err(VaultError::ChangedOnDisk)
+        }
+    }
+
+    /// Keep an encrypted copy of the current vault before removing anything.
+    fn archive_before(&self, reason: &str) -> Result<(), VaultError> {
+        self.ensure_unchanged_on_disk()?;
+        archive_file(&self.usb_root, &vault_file_path(&self.usb_root), reason)
+    }
+
+    /// Make `vault.p2k.bak` an exact copy of the just-written vault (best effort:
+    /// the primary is already committed at this point).
+    fn mirror_backup(&self) {
+        let result = fs::read(vault_file_path(&self.usb_root))
+            .and_then(|raw| write_atomic(&vault_backup_path(&self.usb_root), &raw));
+        if let Err(err) = result {
+            warn!(error = %err, "could not refresh vault.p2k.bak");
+        }
+    }
+
     fn save_internal(&mut self, snapshot_rollback: bool) -> Result<(), VaultError> {
+        self.ensure_unchanged_on_disk()?;
         let dir = pass2key_dir(&self.usb_root);
         create_private_dir(&dir)?;
 
@@ -1470,6 +1598,9 @@ impl UnlockedVault {
 
         // Atomic replace on POSIX filesystems (and best-effort on FAT32/exFAT).
         fs::rename(&tmp_path, &vpath)?;
+        let mut committed = envelope.clone();
+        committed.extend_from_slice(&ciphertext);
+        self.disk_stamp = Some(sha256(&committed));
 
         // Explicitly flush both the renamed file, parent directory, and the USB
         // filesystem itself (syncfs on Linux) so FAT32/exFAT allocation tables
@@ -1738,15 +1869,50 @@ fn write_config_file(usb_root: &Path, config: &VaultConfig) -> Result<(), VaultE
     let cpath = config_file_path(usb_root);
     let toml_str =
         toml::to_string_pretty(config).map_err(|e| VaultError::Encoding(e.to_string()))?;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&cpath)?;
-    f.write_all(toml_str.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    flush_usb_file(&cpath, &dir);
+    write_atomic(&cpath, toml_str.as_bytes())?;
+    Ok(())
+}
+
+/// Write-to-temp, fsync, rename: `path` is always either the old or new content.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = open_private_write(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    flush_usb_file(path, parent);
+    Ok(())
+}
+
+fn file_stamp(path: &Path) -> Result<Option<[u8; 32]>, std::io::Error> {
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(sha256(&raw))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Copy `source` (if it exists) to `.pass2key/history/` under a unique name.
+fn archive_file(usb_root: &Path, source: &Path, reason: &str) -> Result<(), VaultError> {
+    let raw = match fs::read(source) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let dir = pass2key_dir(usb_root).join(HISTORY_DIRNAME);
+    create_private_dir(&dir)?;
+    let suffix = encode_hex(&random_bytes::<4>());
+    write_atomic(
+        &dir.join(format!("vault-{}-{reason}-{suffix}.p2k", now_unix())),
+        &raw,
+    )?;
     Ok(())
 }
 
@@ -1816,7 +1982,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use pass2key_crypto::{Es256KeyPair, sha256};
+    use pass2key_crypto::Es256KeyPair;
 
     use super::*;
 
@@ -2215,6 +2381,114 @@ mod tests {
         let final_open = UnlockedVault::open(&dir, b"brand-new-master-pw").expect("still works");
         assert_eq!(final_open.credential_count(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const PW: &[u8] = b"super-secret-passphrase";
+
+    fn new_vault(name: &str) -> (PathBuf, UnlockedVault) {
+        let dir = temp_dir(name);
+        let vault = UnlockedVault::init(&dir, PW, None, KdfParams::fast_for_tests()).expect("init");
+        (dir, vault)
+    }
+
+    fn test_credential(user: &[u8]) -> StoredCredential {
+        StoredCredential {
+            id: random_bytes::<32>().to_vec(),
+            rp_id: "example.com".to_owned(),
+            rp_name: None,
+            rp_id_hash: sha256(b"example.com"),
+            user_id: user.to_vec(),
+            user_name: None,
+            user_display_name: None,
+            note: None,
+            algorithm: CredentialAlgorithm::Es256,
+            private_key: *Es256KeyPair::generate().private_bytes(),
+            hmac_secret: None,
+            discoverable: true,
+            sign_count: 0,
+            created_at_unix: now_unix(),
+            last_used_at_unix: None,
+        }
+    }
+
+    fn history_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(pass2key_dir(dir).join(HISTORY_DIRNAME))
+            .map(|d| d.map(|e| e.expect("entry").path()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn init_never_overwrites_a_lone_rollback_copy() {
+        let (dir, mut vault) = new_vault("lone-bak");
+        vault.add_credential(test_credential(b"u")).expect("add");
+        drop(vault);
+        fs::rename(vault_file_path(&dir), vault_backup_path(&dir)).expect("simulate crash");
+        let again = UnlockedVault::init(&dir, b"other", None, KdfParams::fast_for_tests());
+        assert!(matches!(again, Err(VaultError::AlreadyExists(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_session_refuses_to_overwrite_newer_data() {
+        let (dir, mut first) = new_vault("stale");
+        let mut second = UnlockedVault::open(&dir, PW).expect("second session");
+        second.add_credential(test_credential(b"b")).expect("add");
+        let result = first.add_credential(test_credential(b"a"));
+        assert!(matches!(result, Err(VaultError::ChangedOnDisk)));
+        assert_eq!(first.credential_count(), 0, "failed write is rolled back");
+        let reopened = UnlockedVault::open(&dir, PW).expect("reopen");
+        assert_eq!(reopened.credential_count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destructive_operations_keep_an_encrypted_copy() {
+        let (dir, mut vault) = new_vault("history");
+        let cred = test_credential(b"u");
+        let id = cred.id.clone();
+        vault.add_credential(cred).expect("add");
+        assert_eq!(history_files(&dir), Vec::<PathBuf>::new());
+        vault.remove_credential_by_id(&id).expect("delete");
+        assert_eq!(history_files(&dir).len(), 1);
+        vault.add_credential(test_credential(b"u")).expect("add");
+        vault.reset_vault().expect("reset");
+        assert_eq!(history_files(&dir).len(), 2);
+        assert!(vault_backup_path(&dir).is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_over_an_existing_vault_archives_it() {
+        let (source, _v) = new_vault("restore-src");
+        let backup = source.join("export.p2k");
+        create_encrypted_backup(&source, &backup).expect("export");
+        let (target, mut existing) = new_vault("restore-dst");
+        existing
+            .add_credential(test_credential(b"keep"))
+            .expect("add");
+        let original = fs::read(vault_file_path(&target)).expect("read");
+        restore_encrypted_backup(&backup, &target, PW, None).expect("restore");
+        assert!(
+            history_files(&target)
+                .iter()
+                .any(|f| fs::read(f).expect("read") == original)
+        );
+        let _ = fs::remove_dir_all(&source);
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn password_change_leaves_a_backup_under_the_new_password() {
+        let (dir, mut vault) = new_vault("rotate");
+        vault
+            .change_password(PW, b"a-brand-new-passphrase")
+            .expect("change");
+        assert_eq!(
+            fs::read(vault_file_path(&dir)).expect("primary"),
+            fs::read(vault_backup_path(&dir)).expect("backup")
+        );
+        UnlockedVault::open(&dir, b"a-brand-new-passphrase").expect("open");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,7 @@
 post_install() {
   getent group pass2key >/dev/null || groupadd --system pass2key
   udevadm control --reload-rules >/dev/null 2>&1 || true
+  modprobe uhid >/dev/null 2>&1 || true
   udevadm trigger /dev/uhid >/dev/null 2>&1 || true
 }
 

@@ -7,7 +7,7 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -34,13 +34,28 @@ use pass2key_usb::{
     UsbStorageDevice, UsbWatcher, is_vault_still_present, list_usb_storage_devices,
 };
 use pass2key_vault::{
-    CredentialSummary, SyncReport, UnlockedVault, VaultKdfParams, create_encrypted_backup,
-    has_vault, inspect_vault, restore_encrypted_backup,
+    CredentialSummary, SyncReport, UnlockedVault, VaultError, VaultKdfParams,
+    create_encrypted_backup, has_vault, inspect_vault, restore_encrypted_backup,
 };
 use tracing::info;
 #[cfg(target_os = "linux")]
 use tracing::warn;
 use zeroize::Zeroizing;
+
+use crate::window::Waker;
+
+/// Turn a vault error into a message the user can act on.
+pub fn user_message(err: &VaultError) -> String {
+    match err {
+        VaultError::ChangedOnDisk => "Kasa dosyası diskte değişmiş. Hiçbir şeyin üzerine \
+             yazılmadı; kasayı kilitleyip yeniden açın."
+            .to_owned(),
+        VaultError::AlreadyExists(_) => "Bu konumda zaten bir kasa var.".to_owned(),
+        VaultError::NotFound(path) => format!("Kasa bulunamadı: {}", path.display()),
+        VaultError::Crypto(_) => "Parola yanlış ya da kasa dosyası bozuk.".to_owned(),
+        other => other.to_string(),
+    }
+}
 
 fn set_private_mode(path: &Path, is_dir: bool) {
     #[cfg(unix)]
@@ -85,6 +100,9 @@ pub struct PathProbe {
 /// Non-secret persistent UI preferences saved at `~/.config/pass2key/ui.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPrefs {
+    /// Use the white theme instead of the black one.
+    #[serde(default)]
+    pub light_theme: bool,
     /// Keep UHID authenticator running in background when the window is closed while unlocked.
     #[serde(default = "default_true")]
     pub keep_running_in_background: bool,
@@ -100,6 +118,7 @@ const fn default_true() -> bool {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
+            light_theme: false,
             keep_running_in_background: true,
             last_selected_path: None,
         }
@@ -249,7 +268,7 @@ pub const fn try_focus_existing_ui_instance() -> bool {
 /// Bind `$XDG_RUNTIME_DIR/pass2key/ui.sock` (`0600`) so launching `pass2key-ui`
 /// again restores the background window and `pass2key lock` locks the session.
 #[cfg(unix)]
-pub fn spawn_ui_ipc_server(tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: egui::Context) {
+pub fn spawn_ui_ipc_server(tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: Waker) {
     let _ = std::thread::Builder::new()
         .name("pass2key-ui-ipc".to_owned())
         .spawn(move || {
@@ -269,12 +288,11 @@ pub fn spawn_ui_ipc_server(tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: egui::Co
                 let mut stream = incoming;
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                 let mut line = String::new();
-                let mut reader = BufReader::new(&stream);
+                let mut reader = BufReader::new((&stream).take(64));
                 if reader.read_line(&mut line).is_ok() {
                     match line.trim() {
                         "show" => {
                             let _ = stream.write_all(b"ok\n");
-                            restore_hyprland_window_blocking();
                             let _ = tx.send(UiIpcCommand::Show);
                             repaint_ctx.request_repaint();
                         }
@@ -282,6 +300,10 @@ pub fn spawn_ui_ipc_server(tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: egui::Co
                             let _ = stream.write_all(b"ok\n");
                             let _ = tx.send(UiIpcCommand::Lock);
                             repaint_ctx.request_repaint();
+                        }
+                        "quit" => {
+                            let _ = stream.write_all(b"ok\n");
+                            let _ = tx.send(UiIpcCommand::Quit);
                         }
                         _ => {}
                     }
@@ -291,7 +313,7 @@ pub fn spawn_ui_ipc_server(tx: mpsc::Sender<UiIpcCommand>, repaint_ctx: egui::Co
 }
 
 #[cfg(not(unix))]
-pub fn spawn_ui_ipc_server(_tx: mpsc::Sender<UiIpcCommand>, _repaint_ctx: egui::Context) {}
+pub fn spawn_ui_ipc_server(_tx: mpsc::Sender<UiIpcCommand>, _repaint_ctx: Waker) {}
 
 /// Remove the single-instance UI socket and runtime state on clean process exit.
 pub fn remove_ui_sock() {
@@ -299,134 +321,11 @@ pub fn remove_ui_sock() {
     let _ = fs::remove_file(ui_state_path());
 }
 
-fn find_my_hyprland_window_addr() -> Option<(String, bool)> {
-    env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let my_pid = u64::from(std::process::id());
-    let out = Command::new("hyprctl")
-        .args(["-j", "clients"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let clients = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()?;
-    let win = clients
-        .as_array()?
-        .iter()
-        .find(|c| c.get("pid").and_then(serde_json::Value::as_u64) == Some(my_pid))?;
-    let addr = win.get("address")?.as_str()?.to_owned();
-    let floating = win
-        .get("floating")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    Some((addr, floating))
-}
-
-/// Ask Hyprland (when running inside a Hyprland session) to float and center
-/// this process's window while keeping it freely resizable (`Super + Right-Click`).
-pub fn spawn_hyprland_auto_float() {
-    if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("pass2key-hypr-float".to_owned())
-        .spawn(move || {
-            for _ in 0..30 {
-                std::thread::sleep(Duration::from_millis(60));
-                if let Some((addr, already_floating)) = find_my_hyprland_window_addr() {
-                    if !already_floating {
-                        let target = format!("address:{addr}");
-                        let _ = Command::new("hyprctl")
-                            .args(["dispatch", "setfloating", &target])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                        let _ = Command::new("hyprctl")
-                            .args(["dispatch", "centerwindow"])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                    return;
-                }
-            }
-        });
-}
-
-/// Move this window silently to Hyprland's `special:pass2key` scratchpad so the
-/// unlocked FIDO2 UHID authenticator stays active in the background with 0% CPU.
-#[must_use]
-pub fn is_hyprland_session() -> bool {
-    env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-}
-
-pub fn spawn_hyprland_hide_to_background() {
-    if !is_hyprland_session() {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("pass2key-hypr-hide".to_owned())
-        .spawn(|| {
-            if let Some((addr, _)) = find_my_hyprland_window_addr() {
-                let arg = format!("special:pass2key,address:{addr}");
-                let _ = Command::new("hyprctl")
-                    .args(["dispatch", "movetoworkspacesilent", &arg])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-        });
-}
-
-pub(crate) fn restore_hyprland_window_blocking() {
-    if !is_hyprland_session() {
-        return;
-    }
-    let Some((addr, _)) = find_my_hyprland_window_addr() else {
-        return;
-    };
-    let active_ws = Command::new("hyprctl")
-        .args(["-j", "activeworkspace"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
-        .and_then(|v| v.get("id").and_then(serde_json::Value::as_i64))
-        .unwrap_or(1);
-
-    let move_arg = format!("{active_ws},address:{addr}");
-    let focus_arg = format!("address:{addr}");
-    let _ = Command::new("hyprctl")
-        .args(["dispatch", "movetoworkspace", &move_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("hyprctl")
-        .args(["dispatch", "focuswindow", &focus_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("hyprctl")
-        .args(["dispatch", "centerwindow"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 #[cfg(target_os = "linux")]
 struct GuiConsentPrompt {
     consent_tx: mpsc::Sender<PendingConsent>,
     last_activity: Arc<Mutex<Instant>>,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 }
 
 #[cfg(target_os = "linux")]
@@ -659,6 +558,8 @@ pub struct ActiveVaultSession {
     pub vault: Arc<Mutex<Option<UnlockedVault>>>,
     pub uhid_running: Arc<AtomicBool>,
     pub uhid_error: Arc<Mutex<Option<String>>>,
+    /// Last failed background write, shown until dismissed.
+    pub op_error: Arc<Mutex<Option<String>>>,
     cached_unlocked: Arc<AtomicBool>,
     cached_has_pin: Arc<AtomicBool>,
     cached_has_recovery: Arc<AtomicBool>,
@@ -672,14 +573,14 @@ pub struct ActiveVaultSession {
     #[cfg(target_os = "linux")]
     consent_tx: mpsc::Sender<PendingConsent>,
     #[cfg(target_os = "linux")]
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 }
 
 impl ActiveVaultSession {
     pub fn start(
         unlocked: UnlockedVault,
         consent_tx: mpsc::Sender<PendingConsent>,
-        repaint_ctx: egui::Context,
+        repaint_ctx: Waker,
     ) -> Self {
         let usb_root = unlocked.usb_root().to_path_buf();
         let label = unlocked.config().label.clone();
@@ -705,7 +606,7 @@ impl ActiveVaultSession {
         let g_auto_lock = Arc::clone(&auto_lock_secs);
         let g_shutdown = Arc::clone(&shutdown);
         let g_cancel = Arc::clone(&cancel_flag);
-        let g_ctx = repaint_ctx.clone();
+        let g_ctx = repaint_ctx;
 
         let guard_thread = std::thread::Builder::new()
             .name("pass2key-ui-usb-guard".to_owned())
@@ -758,6 +659,7 @@ impl ActiveVaultSession {
             vault: shared_vault,
             uhid_running,
             uhid_error,
+            op_error: Arc::new(Mutex::new(None)),
             cached_unlocked,
             cached_has_pin,
             cached_has_recovery,
@@ -824,21 +726,38 @@ impl ActiveVaultSession {
         Some(limit.saturating_sub(elapsed))
     }
 
-    /// Update idle auto-lock immediately in memory and persist `config.toml` off-thread.
-    pub fn spawn_set_auto_lock_secs(&self, secs: u64, ctx: egui::Context) {
-        self.auto_lock_secs.store(secs, Ordering::SeqCst);
+    /// Run a vault write off-thread and report any failure in `op_error`.
+    fn spawn_write(
+        &self,
+        ctx: Waker,
+        write: impl FnOnce(&mut UnlockedVault) -> Result<(), VaultError> + Send + 'static,
+    ) {
         self.touch_activity();
         let vault = Arc::clone(&self.vault);
+        let cached_creds = Arc::clone(&self.cached_creds);
+        let op_error = Arc::clone(&self.op_error);
         let _ = std::thread::Builder::new()
-            .name("pass2key-set-autolock".to_owned())
+            .name("pass2key-vault-write".to_owned())
             .spawn(move || {
                 if let Ok(mut guard) = vault.lock()
                     && let Some(v) = guard.as_mut()
                 {
-                    let _ = v.set_auto_lock_secs(secs);
+                    let result = write(v);
+                    if let Ok(mut slot) = op_error.lock() {
+                        *slot = result.err().map(|e| user_message(&e));
+                    }
+                    if let Ok(mut c) = cached_creds.lock() {
+                        *c = v.list_credentials();
+                    }
                 }
                 ctx.request_repaint();
             });
+    }
+
+    /// Update idle auto-lock immediately in memory and persist `config.toml` off-thread.
+    pub fn spawn_set_auto_lock_secs(&self, secs: u64, ctx: Waker) {
+        self.auto_lock_secs.store(secs, Ordering::SeqCst);
+        self.spawn_write(ctx, move |v| v.set_auto_lock_secs(secs));
     }
 
     #[must_use]
@@ -854,7 +773,7 @@ impl ActiveVaultSession {
     /// Enable or rotate the optional 24-word BIP-39 emergency recovery key off-thread.
     pub fn spawn_enable_recovery_key(
         &self,
-        ctx: egui::Context,
+        ctx: Waker,
     ) -> mpsc::Receiver<Result<Zeroizing<String>, String>> {
         self.touch_activity();
         let (tx, rx) = mpsc::channel();
@@ -870,7 +789,7 @@ impl ActiveVaultSession {
                                 has_recovery.store(true, Ordering::SeqCst);
                                 Ok(phrase)
                             }
-                            Err(e) => Err(e.to_string()),
+                            Err(e) => Err(user_message(&e)),
                         },
                         None => Err("kasa kilitli".to_owned()),
                     },
@@ -883,10 +802,7 @@ impl ActiveVaultSession {
     }
 
     /// Revoke the optional 24-word recovery key (and rotate internal master key) off-thread.
-    pub fn spawn_disable_recovery_key(
-        &self,
-        ctx: egui::Context,
-    ) -> mpsc::Receiver<Result<(), String>> {
+    pub fn spawn_disable_recovery_key(&self, ctx: Waker) -> mpsc::Receiver<Result<(), String>> {
         self.touch_activity();
         let (tx, rx) = mpsc::channel();
         let vault = Arc::clone(&self.vault);
@@ -901,7 +817,7 @@ impl ActiveVaultSession {
                                 has_recovery.store(false, Ordering::SeqCst);
                                 Ok(())
                             }
-                            Err(e) => Err(e.to_string()),
+                            Err(e) => Err(user_message(&e)),
                         },
                         None => Err("kasa kilitli".to_owned()),
                     },
@@ -917,7 +833,7 @@ impl ActiveVaultSession {
     pub fn spawn_set_ctap_pin(
         &self,
         pin: Zeroizing<String>,
-        ctx: egui::Context,
+        ctx: Waker,
     ) -> mpsc::Receiver<Result<(), String>> {
         self.touch_activity();
         let (tx, rx) = mpsc::channel();
@@ -933,7 +849,7 @@ impl ActiveVaultSession {
                                 has_pin.store(true, Ordering::SeqCst);
                                 Ok(())
                             }
-                            Err(e) => Err(e.to_string()),
+                            Err(e) => Err(user_message(&e)),
                         },
                         None => Err("kasa kilitli".to_owned()),
                     },
@@ -968,7 +884,7 @@ impl ActiveVaultSession {
         let t_running = Arc::clone(&self.uhid_running);
         let t_err = Arc::clone(&self.uhid_error);
         let t_consent = self.consent_tx.clone();
-        let t_ctx = self.repaint_ctx.clone();
+        let t_ctx = self.repaint_ctx;
 
         self.uhid_thread = std::thread::Builder::new()
             .name("pass2key-ui-uhid".to_owned())
@@ -976,7 +892,7 @@ impl ActiveVaultSession {
                 let prompt = GuiConsentPrompt {
                     consent_tx: t_consent,
                     last_activity: t_activity,
-                    repaint_ctx: t_ctx.clone(),
+                    repaint_ctx: t_ctx,
                 };
                 let auth = VaultAuthenticator::new(t_vault, prompt, Arc::clone(&t_cancel));
                 t_running.store(true, Ordering::SeqCst);
@@ -1029,26 +945,12 @@ impl ActiveVaultSession {
         id_hex: String,
         user_name: Option<String>,
         note: Option<String>,
-        ctx: egui::Context,
+        ctx: Waker,
     ) {
-        self.touch_activity();
-        let vault = Arc::clone(&self.vault);
-        let cached_creds = Arc::clone(&self.cached_creds);
-        let _ = std::thread::Builder::new()
-            .name("pass2key-edit-cred".to_owned())
-            .spawn(move || {
-                if let Ok(mut guard) = vault.lock()
-                    && let Some(v) = guard.as_mut()
-                    && v.update_credential_metadata(&id_hex, user_name, note)
-                        .is_ok()
-                {
-                    let updated = v.list_credentials();
-                    if let Ok(mut c) = cached_creds.lock() {
-                        *c = updated;
-                    }
-                }
-                ctx.request_repaint();
-            });
+        self.spawn_write(ctx, move |v| {
+            v.update_credential_metadata(&id_hex, user_name, note)
+                .map(|_| ())
+        });
     }
 
     /// Synchronize the active unlocked vault bidirectionally with another USB mount
@@ -1057,7 +959,7 @@ impl ActiveVaultSession {
         &self,
         target_root: PathBuf,
         target_password: Zeroizing<String>,
-        ctx: egui::Context,
+        ctx: Waker,
     ) -> mpsc::Receiver<Result<SyncReport, String>> {
         self.touch_activity();
         let (tx, rx) = mpsc::channel();
@@ -1079,7 +981,7 @@ impl ActiveVaultSession {
                                     }
                                     Ok(report)
                                 }
-                                Err(err) => Err(err.to_string()),
+                                Err(err) => Err(user_message(&err)),
                             }
                         }
                         None => Err("kasa kilitli".to_owned()),
@@ -1093,24 +995,10 @@ impl ActiveVaultSession {
     }
 
     /// Delete a credential off-thread so USB `syncfs` never stalls the UI.
-    pub fn spawn_remove_credential(&self, id_hex: String, ctx: egui::Context) {
-        self.touch_activity();
-        let vault = Arc::clone(&self.vault);
-        let cached_creds = Arc::clone(&self.cached_creds);
-        let _ = std::thread::Builder::new()
-            .name("pass2key-del-cred".to_owned())
-            .spawn(move || {
-                if let Ok(mut guard) = vault.lock()
-                    && let Some(v) = guard.as_mut()
-                    && v.remove_credential_by_hex_prefix(&id_hex).is_ok()
-                {
-                    let updated = v.list_credentials();
-                    if let Ok(mut c) = cached_creds.lock() {
-                        *c = updated;
-                    }
-                }
-                ctx.request_repaint();
-            });
+    pub fn spawn_remove_credential(&self, id_hex: String, ctx: Waker) {
+        self.spawn_write(ctx, move |v| {
+            v.remove_credential_by_hex_prefix(&id_hex).map(|_| ())
+        });
     }
 
     /// Immediately signal cancellation/shutdown and perform thread joins +
@@ -1154,7 +1042,7 @@ pub fn spawn_recover_with_phrase(
     path: PathBuf,
     recovery_phrase: Zeroizing<String>,
     new_password: Zeroizing<String>,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<Result<UnlockedVault, String>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -1165,7 +1053,7 @@ pub fn spawn_recover_with_phrase(
                 recovery_phrase.as_str(),
                 new_password.as_bytes(),
             )
-            .map_err(|e| e.to_string());
+            .map_err(|e| user_message(&e));
             let _ = tx.send(res);
             repaint_ctx.request_repaint();
         });
@@ -1176,13 +1064,13 @@ pub fn spawn_recover_with_phrase(
 pub fn spawn_unlock_vault(
     path: PathBuf,
     password: Zeroizing<String>,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<Result<UnlockedVault, String>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("pass2key-vault-unlock".to_owned())
         .spawn(move || {
-            let res = UnlockedVault::open(&path, password.as_bytes()).map_err(|e| e.to_string());
+            let res = UnlockedVault::open(&path, password.as_bytes()).map_err(|e| user_message(&e));
             let _ = tx.send(res);
             repaint_ctx.request_repaint();
         });
@@ -1194,7 +1082,7 @@ pub fn spawn_init_vault(
     path: PathBuf,
     password: Zeroizing<String>,
     label: Option<String>,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<Result<UnlockedVault, String>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -1206,7 +1094,7 @@ pub fn spawn_init_vault(
                 label,
                 VaultKdfParams::default_production(),
             )
-            .map_err(|e| e.to_string());
+            .map_err(|e| user_message(&e));
             let _ = tx.send(res);
             repaint_ctx.request_repaint();
         });
@@ -1218,7 +1106,7 @@ pub fn spawn_change_password(
     vault: Arc<Mutex<Option<UnlockedVault>>>,
     current_pw: Zeroizing<String>,
     new_pw: Zeroizing<String>,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<Result<(), String>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -1228,7 +1116,7 @@ pub fn spawn_change_password(
                 Ok(mut guard) => match guard.as_mut() {
                     Some(v) => v
                         .change_password(current_pw.as_bytes(), new_pw.as_bytes())
-                        .map_err(|e| e.to_string()),
+                        .map_err(|e| user_message(&e)),
                     None => Err("kasa kilitli".to_owned()),
                 },
                 Err(_) => Err("vault lock poisoned".to_owned()),
@@ -1242,7 +1130,7 @@ pub fn spawn_change_password(
 /// Non-blocking save dialog + encrypted `.p2k` backup export.
 pub fn spawn_encrypted_backup(
     usb_root: PathBuf,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<Option<Result<PathBuf, String>>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -1255,7 +1143,7 @@ pub fn spawn_encrypted_backup(
             let outcome = dest.map(|d| {
                 create_encrypted_backup(&usb_root, &d)
                     .map(|_| d)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| user_message(&e))
             });
             let _ = tx.send(outcome);
             repaint_ctx.request_repaint();
@@ -1264,7 +1152,7 @@ pub fn spawn_encrypted_backup(
 }
 
 /// Non-blocking file picker for `.p2k` encrypted backup restore.
-pub fn spawn_pick_backup_file(repaint_ctx: egui::Context) -> mpsc::Receiver<Option<PathBuf>> {
+pub fn spawn_pick_backup_file(repaint_ctx: Waker) -> mpsc::Receiver<Option<PathBuf>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("pass2key-pick-backup".to_owned())
@@ -1283,7 +1171,7 @@ pub fn spawn_restore_backup(
     backup_file: PathBuf,
     target_root: PathBuf,
     password: Zeroizing<String>,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<Result<UnlockedVault, String>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -1291,7 +1179,7 @@ pub fn spawn_restore_backup(
         .spawn(move || {
             let res =
                 restore_encrypted_backup(&backup_file, &target_root, password.as_bytes(), None)
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| user_message(&e));
             let _ = tx.send(res);
             repaint_ctx.request_repaint();
         });
@@ -1303,7 +1191,7 @@ pub fn spawn_restore_backup(
 pub fn spawn_lock_and_eject_usb(
     mut session: ActiveVaultSession,
     devices: Vec<UsbStorageDevice>,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<Result<(), String>> {
     let (tx, rx) = mpsc::channel();
     let usb_root = session.usb_root.clone();
@@ -1348,9 +1236,7 @@ pub fn spawn_lock_and_eject_usb(
 }
 
 /// Non-blocking host diagnostics + systemd user daemon status check.
-pub fn spawn_host_and_daemon_checks(
-    repaint_ctx: egui::Context,
-) -> mpsc::Receiver<(Vec<HostCheck>, bool)> {
+pub fn spawn_host_and_daemon_checks(repaint_ctx: Waker) -> mpsc::Receiver<(Vec<HostCheck>, bool)> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("pass2key-host-checks".to_owned())
@@ -1378,7 +1264,7 @@ pub fn is_autostart_daemon_active() -> bool {
 /// Toggle the user systemd USB hotplug daemon (`~/.config/systemd/user/pass2key.service`).
 pub fn spawn_toggle_autostart_daemon(
     enable: bool,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<Result<bool, String>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -1434,7 +1320,7 @@ fn toggle_user_systemd_service(enable: bool) -> Result<bool, String> {
 
 /// Background USB hotplug monitor that wakes the UI only when a USB block
 /// device is actually added or removed (zero idle repaints while occluded).
-pub fn spawn_usb_hotplug_notifier(repaint_ctx: egui::Context) -> mpsc::Receiver<()> {
+pub fn spawn_usb_hotplug_notifier(repaint_ctx: Waker) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("pass2key-ui-hotplug".to_owned())
@@ -1457,7 +1343,7 @@ pub fn spawn_usb_hotplug_notifier(repaint_ctx: egui::Context) -> mpsc::Receiver<
 
 pub fn spawn_usb_and_path_scan(
     selected_path: String,
-    repaint_ctx: egui::Context,
+    repaint_ctx: Waker,
 ) -> mpsc::Receiver<(Vec<UsbStorageDevice>, PathProbe)> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -1484,7 +1370,7 @@ pub fn spawn_usb_and_path_scan(
     rx
 }
 
-pub fn spawn_folder_picker(repaint_ctx: egui::Context) -> mpsc::Receiver<Option<PathBuf>> {
+pub fn spawn_folder_picker(repaint_ctx: Waker) -> mpsc::Receiver<Option<PathBuf>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("pass2key-folder-picker".to_owned())
@@ -1688,7 +1574,7 @@ fn find_in_path(bin: &str) -> bool {
 const UDEV_RULE_CONTENT: &str =
     "KERNEL==\"uhid\", SUBSYSTEM==\"misc\", GROUP=\"pass2key\", MODE=\"0660\", TAG+=\"uaccess\"\n";
 
-pub const UDEV_SETUP_CMD: &str = "sudo groupadd -f --system pass2key && printf 'KERNEL==\"uhid\", SUBSYSTEM==\"misc\", GROUP=\"pass2key\", MODE=\"0660\", TAG+=\"uaccess\"\\n' | sudo tee /etc/udev/rules.d/70-pass2key-uhid.rules >/dev/null && sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uhid";
+pub const UDEV_SETUP_CMD: &str = "sudo groupadd -f --system pass2key && printf 'KERNEL==\"uhid\", SUBSYSTEM==\"misc\", GROUP=\"pass2key\", MODE=\"0660\", TAG+=\"uaccess\"\\n' | sudo tee /etc/udev/rules.d/70-pass2key-uhid.rules >/dev/null && sudo udevadm control --reload-rules && echo uhid | sudo tee /etc/modules-load.d/pass2key.conf >/dev/null && sudo modprobe uhid && sudo udevadm trigger /dev/uhid";
 
 pub const OPENSSH_KEYGEN_CMD: &str = "ssh-keygen -t ed25519-sk -O resident -f ~/.ssh/id_ed25519_sk";
 
@@ -1696,9 +1582,7 @@ pub const PAM_SETUP_CMD: &str =
     "mkdir -p ~/.config/Yubico && pamu2fcfg -u \"$USER\" > ~/.config/Yubico/u2f_keys";
 
 /// Explicit on-demand GitHub Releases version check (zero telemetry — runs only when clicked).
-pub fn spawn_check_latest_release(
-    repaint_ctx: egui::Context,
-) -> mpsc::Receiver<Result<String, String>> {
+pub fn spawn_check_latest_release(repaint_ctx: Waker) -> mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("pass2key-update-check".to_owned())
@@ -1747,14 +1631,15 @@ pub fn spawn_check_latest_release(
     rx
 }
 
-pub fn spawn_pkexec_uhid_setup(repaint_ctx: egui::Context) -> mpsc::Receiver<Result<(), String>> {
+pub fn spawn_pkexec_uhid_setup(repaint_ctx: Waker) -> mpsc::Receiver<Result<(), String>> {
     let (tx, rx) = mpsc::channel();
     let script = format!(
-        "modprobe uhid 2>/dev/null || true; \
-         groupadd -f --system pass2key; \
+        "groupadd -f --system pass2key; \
          printf '%s' '{UDEV_RULE_CONTENT}' > /etc/udev/rules.d/70-pass2key-uhid.rules; \
          chmod 0644 /etc/udev/rules.d/70-pass2key-uhid.rules; \
          udevadm control --reload-rules; \
+         echo uhid > /etc/modules-load.d/pass2key.conf; \
+         modprobe uhid 2>/dev/null || true; \
          udevadm trigger /dev/uhid; \
          udevadm settle --timeout=3 2>/dev/null || true"
     );

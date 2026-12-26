@@ -94,7 +94,7 @@ fn check_uhid_device() -> DiagnosticCheck {
             name: "uhid_device",
             status: CheckStatus::Fail,
             detail: "/dev/uhid does not exist (kernel uhid module may not be loaded)".to_owned(),
-            remediation: Some("Load the kernel module with: sudo modprobe uhid".to_owned()),
+            remediation: Some("Load the kernel module now and at boot: echo uhid | sudo tee /etc/modules-load.d/pass2key.conf && sudo modprobe uhid".to_owned()),
         };
     };
 
