@@ -1,3 +1,5 @@
+<a href="https://weond.com"><img align="right" src="https://weond.com/brand/badge/runs-on-weond-dark.svg" alt="Runs on Weond"></a>
+
 # pass2key
 
 A Linux FIDO2/WebAuthn authenticator written in Rust that stores encrypted passkeys on an ordinary USB flash drive.
